@@ -1,0 +1,6 @@
+{
+  "%n nodes": { "one": "%n node", "other": "%n nodes" },
+  "%n edges": { "one": "%n edge", "other": "%n edges" },
+  "%n matches": { "one": "%n match", "other": "%n matches" },
+  "Copied %n nodes": { "one": "Copied %n node", "other": "Copied %n nodes" }
+}

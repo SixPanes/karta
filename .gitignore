@@ -1,0 +1,12 @@
+build/
+pkgbuild/pkg/
+pkgbuild/src/
+pkgbuild/*.pkg.tar.*
+*.o
+*.user
+a.out
+__pycache__/
+*.pyc
+.ruff_cache/
+dev/
+AGENTS.md

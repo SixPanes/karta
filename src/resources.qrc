@@ -1,0 +1,14 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="BoardNode.qml">BoardNode.qml</file>
+        <file alias="ShortcutOverlay.qml">ShortcutOverlay.qml</file>
+        <file alias="SearchOverlay.qml">SearchOverlay.qml</file>
+        <file alias="Minimap.qml">Minimap.qml</file>
+        <file alias="WebCardView.qml">WebCardView.qml</file>
+        <file alias="MediaCardView.qml">MediaCardView.qml</file>
+        <file alias="markdowneditor/LiveMarkdownEditor.qml">markdowneditor/LiveMarkdownEditor.qml</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+    </qresource>
+</RCC>

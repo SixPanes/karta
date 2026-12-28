@@ -1,0 +1,112 @@
+{
+    "edges": [
+        {
+            "color": "6",
+            "fromNode": "c1a2b30000000001",
+            "fromSide": "bottom",
+            "id": "e000000000000001",
+            "label": "400ms live sync",
+            "toNode": "c110020000000002",
+            "toSide": "top"
+        },
+        {
+            "color": "5",
+            "fromNode": "c1a2b30000000001",
+            "fromSide": "right",
+            "id": "e000000000000002",
+            "label": "media",
+            "toNode": "0bcf4e81a8246fdd",
+            "toSide": "left"
+        },
+        {
+            "color": "2",
+            "fromNode": "c110020000000002",
+            "fromSide": "right",
+            "id": "e000000000000003",
+            "label": "flow",
+            "toNode": "k400000000000004",
+            "toSide": "left"
+        },
+        {
+            "color": "3",
+            "fromNode": "0bcf4e81a8246fdd",
+            "fromSide": "right",
+            "id": "e000000000000004",
+            "label": "spec 1.0",
+            "toNode": "f400050000000005",
+            "toSide": "left"
+        }
+    ],
+    "nodes": [
+        {
+            "color": "3",
+            "height": 736,
+            "id": "g200000000000002",
+            "label": "Live Web & JSON Canvas 1.0",
+            "type": "group",
+            "width": 488,
+            "x": 840,
+            "y": 8
+        },
+        {
+            "color": "5",
+            "height": 731,
+            "id": "g100000000000001",
+            "label": "Karta · Spatial Workspace",
+            "type": "group",
+            "width": 368,
+            "x": 20,
+            "y": 8
+        },
+        {
+            "color": "4",
+            "height": 310,
+            "id": "c1a2b30000000001",
+            "text": "# Launch Checklist\n\n- [x] Native C++17 & Qt Quick\n- [x] Live Preview & `⋮⋮` block drag\n- [x] Obsidian vault & `.canvas` 1.0\n- [ ] Ship `v0.1.0` to AUR & Omarchy\n\nToggle tasks right in view mode — auto-saves in `400ms`.",
+            "type": "text",
+            "width": 320,
+            "x": 44,
+            "y": 60
+        },
+        {
+            "color": "6",
+            "height": 300,
+            "id": "c110020000000002",
+            "text": "# Agent & CLI Sync\n\nEdit any board from terminal or AI agents — Karta live-reloads in place:\n\n```sh\nkarta add board.canvas --text \"Idea\" --json\nkarta update board.canvas c11002 --color cyan\nkarta --skill\n```",
+            "type": "text",
+            "width": 320,
+            "x": 44,
+            "y": 415
+        },
+        {
+            "color": "5",
+            "file": "assets/karta-icon-card.jpg",
+            "height": 200,
+            "id": "0bcf4e81a8246fdd",
+            "type": "file",
+            "width": 200,
+            "x": 540,
+            "y": 120
+        },
+        {
+            "color": "2",
+            "height": 256,
+            "id": "k400000000000004",
+            "text": "# Keyboard-First\n\n- **`Tab` / `B`** — quick-branch card\n- **`Ctrl+F`** — fuzzy search\n- **`Ctrl+Shift+T`** — tidy layout\n- **`M`** minimap · **`F`** fit · **`?`** help",
+            "type": "text",
+            "width": 320,
+            "x": 480,
+            "y": 442
+        },
+        {
+            "color": "3",
+            "height": 660,
+            "id": "f400050000000005",
+            "type": "link",
+            "url": "https://jsoncanvas.org/spec/1.0/",
+            "width": 440,
+            "x": 864,
+            "y": 60
+        }
+    ]
+}

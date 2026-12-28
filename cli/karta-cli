@@ -1,0 +1,2401 @@
+#!/usr/bin/env python3
+"""
+karta-cli — Token-efficient CLI for collaborative Obsidian JSON Canvas (.canvas) files.
+Implements JSON Canvas Spec 1.0 (https://jsoncanvas.org/spec/1.0/).
+Zero external dependencies (Python 3 standard library only).
+"""
+
+__version__ = "0.1.0"
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import stat
+import sys
+import tempfile
+import textwrap
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+
+
+def resolve_state_dir() -> Path:
+    override = os.environ.get("KARTA_STATE_DIR", "").strip()
+    if override:
+        return Path(override)
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg_state and os.path.isabs(xdg_state):
+        return Path(xdg_state) / "karta-cli"
+    return Path.home() / ".local" / "state" / "karta-cli"
+
+
+SKILL_MD = f"""---
+name: karta
+description: Token-efficient CLI and native graphical editor for Obsidian JSON Canvas (.canvas) files. Use whenever reading, building, linking, or tidying `.canvas` files.
+version: {__version__}
+requires: python>=3.10, stdlib only
+---
+
+# karta — Obsidian JSON Canvas (.canvas) CLI & Editor
+
+Always use `karta` (unified GUI + CLI) or `karta-cli` (standalone CLI) instead of editing raw `.canvas` JSON directly. It handles **JSON Canvas Spec 1.0** compliance, **stateful diffing** (so you only pay tokens for what changed since your last read), **2D bounding-box layout & collision avoidance**, **z-index ordering** (groups behind cards), and **automatic edge anchor sides** (`fromSide` / `toSide`).
+
+## Quick-Start
+
+```bash
+# Open a board in the native GUI:
+karta board.canvas
+
+# Start a fresh session with full context. Use --peek to leave the shared snapshot alone.
+karta read board.canvas --full --peek
+karta read board.canvas --diff-only --json
+
+# Create a card and pass its generated ID straight to get (requires Python 3).
+id=$(karta add board.canvas --text "Prototype" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])') || exit 1
+karta get board.canvas "$id" --json
+
+# Inspect full content and edges of specific card(s) or group(s) by ID or unique prefix:
+karta get board.canvas 8a9b 1a2b
+
+# Add a card near an existing card with automatic layout, collision avoidance, and edge link:
+karta add board.canvas --near 8a9b --dir right --link --label "next" \\
+  --color green --text "## Next Step\\n- [ ] Prototype\\n- [ ] Verify"
+
+# Update text, toggle markdown checkboxes, or change color:
+karta update board.canvas 8a9b --check "Prototype"
+karta update board.canvas 8a9b --append "\\n- [ ] Ship" --color cyan
+
+# Wrap cards into a labeled group, auto-tidy overlaps/arrows, or undo:
+karta group board.canvas --wrap 8a9b,1a2b --label "Core" --color cyan --tidy
+karta tidy board.canvas
+karta undo board.canvas
+```
+
+## Core Collaborative Workflow
+
+1. **Stateful diff reads (`karta read <file.canvas>`):**
+   - **First run:** Prints the full canvas and saves a snapshot in `$XDG_STATE_HOME/karta-cli/` (mode `0700`/`0600`).
+   - **Subsequent runs:** Prints **only** the diff (`+ ADDED`, `~ MODIFIED`, `- REMOVED` nodes and edges) since the last read or mutation, followed by a compact **Spatial Index** (`[id] (type, color, group) @ (x,y wxh) — "first line..."`).
+   - All CLI mutations automatically update the snapshot so the next `karta read` only reports changes made externally (e.g. in the Karta GUI or Obsidian).
+   - The baseline is shared by canvas path. Use `--full` for a fresh overview, `--peek` to leave the baseline intact, or `--reset` to start over. Combine `--full --peek` to inspect without consuming another agent’s changes.
+   - `--diff-only` skips the spatial index. With no baseline you still receive the full board. `--json` always omits the index. Check `mode` first. In `full` mode, `nodes` and `edges` are arrays. In `diff` mode each contains `added`, `removed` and `modified` arrays. Modified entries carry `before`, `after` and `changed_fields`.
+2. **Targeted inspection (`karta get <file.canvas> <id...>`):**
+   - Pass full 16-char hex IDs or unique prefixes (e.g. 4–6 chars). Passing a group ID prints the group and all member cards. Use `--json` for full `nodes` and incident `edges` with both endpoint IDs.
+3. **Zero-math layout (`karta add`, `karta update`, `karta link`, `karta unlink`):**
+   - `add`: `--text`/`--stdin` (`--raw`), `--file` (`--subpath`), `--url`; place via `--near <id> --dir <right|below|left|above>` or `--inside <group_id>`; optional `--link`, `--link-from`, `--link-to`, `--label`, `--color`, `--edge-color`, `--x/--y/--width/--height`, `--no-avoid`, `--json` (stdout JSON with stable `id`).
+   - `update`: All nodes accept `--color`, `--x/--y/--width/--height`. Text cards accept `--text` or `--stdin`, `--append`, `--prepend`, `--raw`, `--check`/`--uncheck` (substring or 1-based index) and `--no-resize`. Use `--file`/`--subpath` for files, `--url` for links and `--label` for groups. Pass a literal option as `--text=--skill` or pipe text via `--stdin`. Invoke `--skill` alone for this guide.
+   - `link` / `unlink`: `--from <id> --to <id>` (`--label`, `--color`, `--from-side`, `--to-side`, `--bidirectional`, or `--id` for `unlink`).
+4. **Structure & cleanup (`karta group`, `karta tidy`, `karta move`, `karta remove`, `karta undo`):**
+   - `group`: `--wrap id1,id2` (new group around cards), `--into <gid> --ids id1,id2`, `--label`, `--color`, `--tidy`, `--mode <stack|grid|row>`, `--cols`, `--near`, `--dir`, `--group-gap` / `--gap` (outer group clearance; internal card spacing inside groups is 20px), `--json` (stdout JSON with stable `id`, including destination group ID for `--into`).
+   - `tidy`: whole-canvas de-overlap + edge anchor refresh; or `--group <gid> --mode <stack|grid|row> --cols N`, `--root <id> --dir <dir>`, `--pack-groups`, `--gap`, `--top-card-gap`, `--group-gap`.
+   - `move`: moves a card or an entire group with its members (`--near --dir --gap`, `--dx/--dy`, or `--x/--y`).
+   - `remove`: deletes node(s)/group(s) and cleans up connected edges (`--with-contents` also deletes group members).
+   - `undo`: reverts the last CLI mutation (up to 20 steps). Refuses to overwrite if the file changed externally (or if a legacy undo entry lacks a head hash); pass `--force` to override. Only pops history after the atomic write succeeds.
+5. **Validation & GUI helpers (on `karta`):**
+   - `karta check <file.canvas> [--json]` — validate JSON Canvas 1.0 structure & references.
+   - `karta stats <file.canvas> [--json]` — print node/edge counts by type.
+   - `karta create <file.canvas> [--json]` — create an empty valid `.canvas` file.
+   - `karta --skill` / `karta-cli --skill` — print this SKILL.md to stdout and exit 0 (offline, zero FS/network I/O).
+
+## Install as an Agent Skill
+
+```bash
+mkdir -p ~/.agents/skills/karta && karta --skill > ~/.agents/skills/karta/SKILL.md
+```
+"""
+MAX_UNDO_HISTORY = 20
+DEFAULT_CARD_GAP = 40
+DEFAULT_TOP_CARD_GAP = 80
+DEFAULT_GROUP_GAP = 140
+
+COLOR_MAP = {
+    "1": "1",
+    "red": "1",
+    "2": "2",
+    "orange": "2",
+    "3": "3",
+    "yellow": "3",
+    "4": "4",
+    "green": "4",
+    "5": "5",
+    "cyan": "5",
+    "blue": "5",
+    "6": "6",
+    "purple": "6",
+}
+
+COLOR_NAMES = {
+    "1": "1:red",
+    "2": "2:orange",
+    "3": "3:yellow",
+    "4": "4:green",
+    "5": "5:cyan",
+    "6": "6:purple",
+}
+
+
+def gen_id() -> str:
+    """Generate a 16-character lowercase hex ID (Obsidian standard)."""
+    return secrets.token_hex(8)
+
+
+def normalize_color(color: Optional[str]) -> Optional[str]:
+    if not color:
+        return None
+    c = color.strip().lower()
+    if c in ("none", "null", "clear", "default", ""):
+        return None
+    if c in COLOR_MAP:
+        return COLOR_MAP[c]
+    if re.match(r"^#[0-9a-fA-F]{6}$", color.strip()):
+        return color.strip().upper()
+    raise ValueError(
+        f"Invalid color '{color}'. Use 1..6, red/orange/yellow/green/cyan/purple, #RRGGBB, or none."
+    )
+
+
+def format_color(color: Optional[str]) -> str:
+    if not color:
+        return "-"
+    return COLOR_NAMES.get(str(color), str(color))
+
+
+def unescape_cli_text(s: str, raw: bool = False) -> str:
+    """Convert literal \\n and \\t from CLI arguments into actual newlines/tabs."""
+    if raw:
+        return s
+    # Replace literal \n and \t when passed via shell arguments
+    return s.replace("\\n", "\n").replace("\\t", "\t")
+
+
+def estimate_text_dimensions(
+    text: str, width_override: Optional[int] = None, height_override: Optional[int] = None
+) -> Tuple[int, int]:
+    """Estimate readable width and height in pixels for a markdown text card in Obsidian."""
+    lines = text.split("\n") if text else [""]
+    max_line_len = max((len(line) for line in lines), default=0)
+
+    if width_override is not None:
+        width = width_override
+    else:
+        if max_line_len <= 25 and len(lines) <= 3:
+            width = 240
+        elif max_line_len <= 45:
+            width = 300
+        elif max_line_len <= 70:
+            width = 360
+        else:
+            width = 420
+
+    if height_override is not None:
+        height = height_override
+    else:
+        # Approx chars per line inside card after padding
+        chars_per_line = max(20, int((width - 40) / 7.5))
+        visual_lines = 0
+        heading_bonus = 0
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                visual_lines += 1
+            else:
+                wrapped = max(1, math.ceil(len(line) / chars_per_line))
+                visual_lines += wrapped
+                if stripped.startswith("#"):
+                    heading_bonus += 12
+        # Base padding (top + bottom ~ 44px) + ~24px per visual line
+        calc_h = 44 + (visual_lines * 24) + heading_bonus
+        # Snap to multiples of 10, minimum 80
+        height = max(80, int(math.ceil(calc_h / 10.0) * 10))
+
+    return width, height
+
+
+def first_line_preview(node: Dict[str, Any], max_len: int = 65) -> str:
+    ntype = node.get("type", "text")
+    if ntype == "text":
+        raw = node.get("text", "").strip()
+        first = raw.split("\n", 1)[0].strip() if raw else "(empty)"
+        total_lines = len(raw.split("\n")) if raw else 0
+        suffix = f" (+{total_lines - 1}L)" if total_lines > 1 else ""
+        if len(first) > max_len:
+            first = first[: max_len - 3] + "..."
+        return f'"{first}"{suffix}'
+    elif ntype == "file":
+        sub = node.get("subpath", "")
+        return f'file:{node.get("file", "")}{sub}'
+    elif ntype == "link":
+        return f'url:{node.get("url", "")}'
+    elif ntype == "group":
+        return f'group:"{node.get("label", "")}"'
+    return "(unknown)"
+
+
+def ensure_state_dir() -> Path:
+    state_dir = resolve_state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
+    return state_dir
+
+
+def resolve_canvas_path(canvas_path: Path) -> Path:
+    """Resolve symlinks once so locking, reading, replacing, and state keys share one target."""
+    return Path(os.path.realpath(str(canvas_path)))
+
+
+def state_key_for_path(canvas_path: Path) -> str:
+    resolved = str(resolve_canvas_path(canvas_path))
+    return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+
+
+def get_snapshot_path(canvas_path: Path) -> Path:
+    return ensure_state_dir() / f"{state_key_for_path(canvas_path)}.snapshot.json"
+
+
+def get_undo_path(canvas_path: Path) -> Path:
+    return ensure_state_dir() / f"{state_key_for_path(canvas_path)}.undo.json"
+
+
+def get_lock_path(canvas_path: Path) -> Path:
+    return ensure_state_dir() / f"{state_key_for_path(canvas_path)}.lock"
+
+
+@contextlib.contextmanager
+def canvas_lock(canvas_path: Path) -> Iterator[None]:
+    lock_path = get_lock_path(canvas_path)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+MISSING_REV = "MISSING"
+
+
+def current_file_rev(path: Path) -> str:
+    """Return 'MISSING' if path does not exist, else SHA-256 hex digest of its raw bytes."""
+    if not path.exists():
+        return MISSING_REV
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def atomic_write_text(
+    path: Path,
+    text: str,
+    mode: int = 0o600,
+    expected_rev: Optional[str] = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if expected_rev is not None and current_file_rev(path) != expected_rev:
+            raise RuntimeError(
+                f"{path.name} changed on disk before commit. Refusing to overwrite newer external changes."
+            )
+        os.replace(tmp_path, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def canvas_hash(data: Dict[str, Any]) -> str:
+    canonical = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def load_canvas_with_rev(canvas_path: Path, create_if_missing: bool = False) -> Tuple[Dict[str, Any], str]:
+    if not canvas_path.exists():
+        if create_if_missing:
+            return {"nodes": [], "edges": []}, MISSING_REV
+        raise FileNotFoundError(f"Canvas file not found: {canvas_path}")
+    raw = canvas_path.read_bytes()
+    if not raw.strip():
+        for _ in range(3):
+            time.sleep(0.05)
+            raw = canvas_path.read_bytes()
+            if raw.strip():
+                break
+    if not raw.strip():
+        raise ValueError(
+            f"Canvas file is empty: {canvas_path}. Refusing to treat it as a blank canvas."
+        )
+    base_rev = hashlib.sha256(raw).hexdigest()
+    content = raw.decode("utf-8")
+    data = json.loads(content)
+    if not isinstance(data, dict):
+        raise ValueError(f"Canvas file root must be a JSON object: {canvas_path}")
+    if "nodes" not in data:
+        data["nodes"] = []
+    elif not isinstance(data["nodes"], list):
+        raise ValueError(f"Canvas 'nodes' field must be a list: {canvas_path}")
+    if "edges" not in data:
+        data["edges"] = []
+    elif not isinstance(data["edges"], list):
+        raise ValueError(f"Canvas 'edges' field must be a list: {canvas_path}")
+    return data, base_rev
+
+
+def load_canvas(canvas_path: Path, create_if_missing: bool = False) -> Dict[str, Any]:
+    data, _ = load_canvas_with_rev(canvas_path, create_if_missing=create_if_missing)
+    return data
+
+
+def ensure_group_z_order(data: Dict[str, Any]) -> None:
+    """
+    Per JSON Canvas Spec 1.0, nodes are ordered by z-index (first = bottom layer).
+    Ensure group nodes always come before non-group nodes so groups render behind cards.
+    If nested groups exist, larger groups come before smaller groups.
+    """
+    groups = [n for n in data["nodes"] if n.get("type") == "group"]
+    others = [n for n in data["nodes"] if n.get("type") != "group"]
+    groups.sort(key=lambda g: -(g.get("width", 0) * g.get("height", 0)))
+    data["nodes"] = groups + others
+
+
+def save_canvas(
+    canvas_path: Path,
+    data: Dict[str, Any],
+    record_undo: bool = True,
+    update_snapshot: bool = True,
+    expected_hash: Optional[str] = None,
+    expected_rev: Optional[str] = None,
+) -> None:
+    target_path = resolve_canvas_path(canvas_path)
+    ensure_group_z_order(data)
+    prev_data: Optional[Dict[str, Any]] = None
+    if expected_rev is not None:
+        disk_rev = current_file_rev(target_path)
+        if disk_rev != expected_rev:
+            raise RuntimeError(
+                f"{canvas_path.name} changed on disk while preparing this edit. "
+                "Refusing to overwrite newer external changes."
+            )
+    if (record_undo or expected_hash is not None) and target_path.exists():
+        prev_data = load_canvas(target_path)
+        if expected_hash is not None and canvas_hash(prev_data) != expected_hash:
+            raise RuntimeError(
+                f"{canvas_path.name} changed on disk while preparing this edit. "
+                "Refusing to overwrite newer external changes."
+            )
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.exists():
+        mode = stat.S_IMODE(target_path.stat().st_mode)
+    else:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    text = json.dumps(data, indent="\t", ensure_ascii=False) + "\n"
+    atomic_write_text(target_path, text, mode=mode, expected_rev=expected_rev)
+    if record_undo and prev_data is not None:
+        push_undo_entry(target_path, prev_data, after_data=data)
+    if update_snapshot:
+        save_snapshot(target_path, data)
+
+
+def save_snapshot(canvas_path: Path, data: Dict[str, Any]) -> None:
+    snap_path = get_snapshot_path(canvas_path)
+    atomic_write_text(snap_path, json.dumps(data, ensure_ascii=False), mode=0o600)
+
+
+def load_snapshot(canvas_path: Path) -> Optional[Dict[str, Any]]:
+    snap_path = get_snapshot_path(canvas_path)
+    if not snap_path.exists():
+        return None
+    try:
+        return json.loads(snap_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def push_undo_entry(
+    canvas_path: Path,
+    before_data: Dict[str, Any],
+    after_data: Optional[Dict[str, Any]] = None,
+) -> None:
+    undo_path = get_undo_path(canvas_path)
+    history: List[Any] = []
+    if undo_path.exists():
+        try:
+            history = json.loads(undo_path.read_text(encoding="utf-8"))
+        except Exception:
+            history = []
+    entry: Any = (
+        {"before": before_data, "after_hash": canvas_hash(after_data)}
+        if after_data is not None
+        else before_data
+    )
+    history.append(entry)
+    if len(history) > MAX_UNDO_HISTORY:
+        history = history[-MAX_UNDO_HISTORY:]
+    atomic_write_text(undo_path, json.dumps(history, ensure_ascii=False), mode=0o600)
+
+
+def push_undo(canvas_path: Path, after_data: Optional[Dict[str, Any]] = None) -> None:
+    try:
+        current = load_canvas(resolve_canvas_path(canvas_path))
+    except Exception:
+        return
+    push_undo_entry(canvas_path, current, after_data=after_data)
+
+
+def peek_undo(canvas_path: Path) -> Optional[Tuple[Dict[str, Any], Optional[str]]]:
+    undo_path = get_undo_path(canvas_path)
+    if not undo_path.exists():
+        return None
+    try:
+        history = json.loads(undo_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not history:
+        return None
+    top = history[-1]
+    if isinstance(top, dict) and "before" in top and isinstance(top["before"], dict):
+        after_hash = top.get("after_hash")
+        return top["before"], (str(after_hash) if after_hash else None)
+    if isinstance(top, dict):
+        return top, None
+    return None
+
+
+def pop_undo(canvas_path: Path) -> Optional[Dict[str, Any]]:
+    undo_path = get_undo_path(canvas_path)
+    if not undo_path.exists():
+        return None
+    try:
+        history = json.loads(undo_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not history:
+        return None
+    top = history.pop()
+    atomic_write_text(undo_path, json.dumps(history, ensure_ascii=False), mode=0o600)
+    if isinstance(top, dict) and "before" in top and isinstance(top["before"], dict):
+        return top["before"]
+    return top
+
+
+def resolve_id(items: List[Dict[str, Any]], query_id: str, kind: str = "node") -> Dict[str, Any]:
+    """Find a node or edge by exact ID or unique prefix."""
+    q = query_id.strip()
+    if not q:
+        raise ValueError(f"{kind.capitalize()} ID cannot be blank")
+    for item in items:
+        if item.get("id") == q:
+            return item
+    matches = [item for item in items if str(item.get("id", "")).startswith(q)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        ids = ", ".join(m.get("id", "") for m in matches)
+        raise ValueError(f"Ambiguous {kind} ID prefix '{q}' matches multiple: {ids}")
+    raise ValueError(f"No {kind} found matching ID '{q}'")
+
+
+def is_inside_group(node: Dict[str, Any], group: Dict[str, Any]) -> bool:
+    """Return True if node's center is physically inside group's bounding box."""
+    if node.get("id") == group.get("id"):
+        return False
+    gx, gy = group.get("x", 0), group.get("y", 0)
+    gw, gh = group.get("width", 0), group.get("height", 0)
+    cx = node.get("x", 0) + node.get("width", 0) / 2.0
+    cy = node.get("y", 0) + node.get("height", 0) / 2.0
+    return (gx <= cx <= gx + gw) and (gy <= cy <= gy + gh)
+
+
+def find_containing_group(node: Dict[str, Any], nodes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Find the smallest group containing this node."""
+    if node.get("type") == "group":
+        return None
+    containing = [
+        g
+        for g in nodes
+        if g.get("type") == "group" and is_inside_group(node, g)
+    ]
+    if not containing:
+        return None
+    containing.sort(key=lambda g: g.get("width", 0) * g.get("height", 0))
+    return containing[0]
+
+
+def is_group_nested_in(inner: Dict[str, Any], outer: Dict[str, Any]) -> bool:
+    """Return True if inner group is fully contained inside a strictly larger outer group."""
+    if inner.get("id") == outer.get("id"):
+        return False
+    ix, iy, iw, ih = inner.get("x", 0), inner.get("y", 0), inner.get("width", 0), inner.get("height", 0)
+    ox, oy, ow, oh = outer.get("x", 0), outer.get("y", 0), outer.get("width", 0), outer.get("height", 0)
+    if (ow * oh) <= (iw * ih):
+        return False
+    return ix >= ox and iy >= oy and ix + iw <= ox + ow and iy + ih <= oy + oh
+
+
+def get_top_level_items(
+    nodes: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]:
+    """
+    Partition nodes into top-level layout items (top-level groups + standalone cards)
+    and a map from each top-level group ID -> all descendant nodes (cards + nested groups).
+    """
+    groups = [n for n in nodes if n.get("type") == "group"]
+    cards = [n for n in nodes if n.get("type") != "group"]
+
+    nested_parent: Dict[str, str] = {}
+    for g in groups:
+        parents = [p for p in groups if is_group_nested_in(g, p)]
+        if parents:
+            parents.sort(key=lambda p: p.get("width", 0) * p.get("height", 0))
+            nested_parent[g["id"]] = parents[0]["id"]
+
+    def top_group_id(gid: str) -> str:
+        seen: Set[str] = set()
+        curr = gid
+        while curr in nested_parent and curr not in seen:
+            seen.add(curr)
+            curr = nested_parent[curr]
+        return curr
+
+    top_groups = [g for g in groups if g["id"] not in nested_parent]
+    members_map: Dict[str, List[Dict[str, Any]]] = {g["id"]: [] for g in top_groups}
+
+    for g in groups:
+        if g["id"] in nested_parent:
+            members_map[top_group_id(g["id"])].append(g)
+
+    standalone_cards: List[Dict[str, Any]] = []
+    for c in cards:
+        grp = find_containing_group(c, nodes)
+        if grp is not None:
+            members_map[top_group_id(grp["id"])].append(c)
+        else:
+            standalone_cards.append(c)
+
+    return top_groups + standalone_cards, members_map
+
+
+def translate_unit(
+    unit: Dict[str, Any],
+    members_map: Dict[str, List[Dict[str, Any]]],
+    dx: int,
+    dy: int,
+) -> None:
+    """Move a top-level node (and all its descendant nodes, if it is a group) by (dx, dy)."""
+    if dx == 0 and dy == 0:
+        return
+    unit["x"] = int(unit.get("x", 0) + dx)
+    unit["y"] = int(unit.get("y", 0) + dy)
+    for m in members_map.get(unit.get("id", ""), []):
+        m["x"] = int(m.get("x", 0) + dx)
+        m["y"] = int(m.get("y", 0) + dy)
+
+
+def _positive_shift_to_clear(
+    a: Dict[str, Any],
+    b: Dict[str, Any],
+    req_gap: int,
+    trigger_gap: Optional[int] = None,
+) -> Optional[Tuple[Dict[str, Any], int, int]]:
+    """
+    Return (target_node, dx, dy) with non-negative dx, dy that separates rects a and b
+    by at least req_gap if they are closer than trigger_gap (defaults to req_gap).
+    """
+    ax, ay, aw, ah = a.get("x", 0), a.get("y", 0), a.get("width", 0), a.get("height", 0)
+    bx, by, bw, bh = b.get("x", 0), b.get("y", 0), b.get("width", 0), b.get("height", 0)
+    check_pad = req_gap if trigger_gap is None else trigger_gap
+    if not rects_overlap((ax, ay, aw, ah), (bx, by, bw, bh), padding=check_pad):
+        return None
+
+    gap_b_right = bx - (ax + aw)
+    gap_a_right = ax - (bx + bw)
+    gap_b_down = by - (ay + ah)
+    gap_a_down = ay - (by + bh)
+
+    # If already separated on at least one axis, widen the largest existing gap monotonically.
+    sep_options: List[Tuple[int, Dict[str, Any], int, int]] = []
+    if gap_b_right >= 0:
+        sep_options.append((gap_b_right, b, req_gap - gap_b_right, 0))
+    if gap_a_right >= 0:
+        sep_options.append((gap_a_right, a, req_gap - gap_a_right, 0))
+    if gap_b_down >= 0:
+        sep_options.append((gap_b_down, b, 0, req_gap - gap_b_down))
+    if gap_a_down >= 0:
+        sep_options.append((gap_a_down, a, 0, req_gap - gap_a_down))
+
+    if sep_options:
+        sep_options.sort(key=lambda item: item[0], reverse=True)
+        _, target, dx, dy = sep_options[0]
+        return target, int(dx), int(dy)
+
+    # Intersecting in both X and Y: pick the smallest positive push to avoid oscillation.
+    push_options: List[Tuple[int, Dict[str, Any], int, int]] = [
+        ((ax + aw + req_gap) - bx, b, (ax + aw + req_gap) - bx, 0),
+        ((ay + ah + req_gap) - by, b, 0, (ay + ah + req_gap) - by),
+        ((bx + bw + req_gap) - ax, a, (bx + bw + req_gap) - ax, 0),
+        ((by + bh + req_gap) - ay, a, 0, (by + bh + req_gap) - ay),
+    ]
+    push_options.sort(key=lambda item: item[0])
+    _, target, dx, dy = push_options[0]
+    return target, int(dx), int(dy)
+
+
+def rects_overlap(
+    r1: Tuple[int, int, int, int], r2: Tuple[int, int, int, int], padding: int = 16
+) -> bool:
+    x1, y1, w1, h1 = r1
+    x2, y2, w2, h2 = r2
+    return not (
+        x1 + w1 + padding <= x2
+        or x2 + w2 + padding <= x1
+        or y1 + h1 + padding <= y2
+        or y2 + h2 + padding <= y1
+    )
+
+
+def compute_best_sides(from_node: Dict[str, Any], to_node: Dict[str, Any]) -> Tuple[str, str]:
+    """Compute natural fromSide and toSide between two nodes based on relative geometry."""
+    fx, fy, fw, fh = (
+        from_node.get("x", 0),
+        from_node.get("y", 0),
+        from_node.get("width", 0),
+        from_node.get("height", 0),
+    )
+    tx, ty, tw, th = (
+        to_node.get("x", 0),
+        to_node.get("y", 0),
+        to_node.get("width", 0),
+        to_node.get("height", 0),
+    )
+
+    fcx, fcy = fx + fw / 2.0, fy + fh / 2.0
+    tcx, tcy = tx + tw / 2.0, ty + th / 2.0
+
+    # Check clear non-overlapping separation along axes first
+    dx_right = tx - (fx + fw)  # to_node is to the right of from_node
+    dx_left = fx - (tx + tw)   # to_node is to the left of from_node
+    dy_down = ty - (fy + fh)   # to_node is below from_node
+    dy_up = fy - (ty + th)     # to_node is above from_node
+
+    if dx_right >= max(dy_down, dy_up, 0):
+        return "right", "left"
+    if dx_left >= max(dy_down, dy_up, 0):
+        return "left", "right"
+    if dy_down >= max(dx_right, dx_left, 0):
+        return "bottom", "top"
+    if dy_up >= max(dx_right, dx_left, 0):
+        return "top", "bottom"
+
+    # Fallback to center-to-center angle
+    dx = tcx - fcx
+    dy = tcy - fcy
+    if abs(dx) >= abs(dy):
+        return ("right", "left") if dx >= 0 else ("left", "right")
+    else:
+        return ("bottom", "top") if dy >= 0 else ("top", "bottom")
+
+
+def format_node_full(node: Dict[str, Any], nodes: List[Dict[str, Any]]) -> str:
+    nid = node.get("id")
+    ntype = node.get("type", "text")
+    x, y, w, h = node.get("x", 0), node.get("y", 0), node.get("width", 0), node.get("height", 0)
+    col = format_color(node.get("color"))
+    grp = find_containing_group(node, nodes)
+    grp_str = f" in:{grp['id'][:8]}({grp.get('label', '')})" if grp else ""
+
+    header = f"[{nid}] ({ntype}, color:{col}{grp_str}) @ ({x},{y} {w}x{h})"
+    if ntype == "text":
+        body = textwrap.indent(node.get("text", ""), "    | ")
+        return f"{header}\n{body}"
+    elif ntype == "file":
+        sub = f" subpath:{node.get('subpath')}" if node.get("subpath") else ""
+        return f"{header}\n    | file: {node.get('file', '')}{sub}"
+    elif ntype == "link":
+        return f"{header}\n    | url: {node.get('url', '')}"
+    elif ntype == "group":
+        members = [
+            n["id"][:8]
+            for n in nodes
+            if n.get("type") != "group" and is_inside_group(n, node)
+        ]
+        m_str = ", ".join(members) if members else "empty"
+        return f'{header} label:"{node.get("label", "")}" members:[{m_str}]'
+    return header
+
+
+def format_spatial_index(data: Dict[str, Any]) -> str:
+    nodes = data.get("nodes", [])
+    edges = data.get("edges", [])
+    lines: List[str] = []
+
+    groups = [n for n in nodes if n.get("type") == "group"]
+    cards = [n for n in nodes if n.get("type") != "group"]
+
+    lines.append(f"=== SPATIAL INDEX ({len(cards)} cards, {len(groups)} groups, {len(edges)} edges) ===")
+    if groups:
+        lines.append("-- Groups --")
+        for g in groups:
+            gid = g.get("id", "")
+            col = format_color(g.get("color"))
+            x, y, w, h = g.get("x", 0), g.get("y", 0), g.get("width", 0), g.get("height", 0)
+            members = [c.get("id", "")[:8] for c in cards if is_inside_group(c, g)]
+            m_str = ", ".join(members) if members else "none"
+            lines.append(
+                f'  [{gid}] GROUP "{g.get("label", "")}" (color:{col}) @ ({x},{y} {w}x{h}) -> contains:[{m_str}]'
+            )
+
+    if cards:
+        lines.append("-- Cards --")
+        for c in cards:
+            cid = c.get("id", "")
+            ctype = c.get("type", "text")
+            col = format_color(c.get("color"))
+            x, y, w, h = c.get("x", 0), c.get("y", 0), c.get("width", 0), c.get("height", 0)
+            grp = find_containing_group(c, nodes)
+            g_tag = f", in:{grp['id'][:8]}" if grp else ""
+            preview = first_line_preview(c)
+            lines.append(f"  [{cid}] ({ctype}, color:{col}{g_tag}) @ ({x},{y} {w}x{h}) — {preview}")
+
+    if edges:
+        lines.append("-- Edges --")
+        for e in edges:
+            eid = e.get("id", "")
+            fn = e.get("fromNode", "")
+            tn = e.get("toNode", "")
+            fs = e.get("fromSide", "?")
+            ts = e.get("toSide", "?")
+            lbl = f' "{e.get("label")}"' if e.get("label") else ""
+            col = f" (color:{format_color(e.get('color'))})" if e.get("color") else ""
+            lines.append(f"  [{eid}] {fn} ({fs}) --> {tn} ({ts}){lbl}{col}")
+
+    return "\n".join(lines)
+
+
+# ============================================================================
+# COMMANDS
+# ============================================================================
+
+
+def diff_records(previous: List[Dict[str, Any]], current: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compare by ID, preserving missing fields separately from explicit JSON null."""
+    before = {item["id"]: item for item in previous}
+    after = {item["id"]: item for item in current}
+    modified = []
+    for item_id, new in after.items():
+        if item_id not in before:
+            continue
+        old = before[item_id]
+        fields = old.keys() ^ new.keys()
+        for key in old.keys() & new.keys():
+            if old[key] != new[key]:
+                fields.add(key)
+            elif isinstance(old[key], (list, dict, bool)) or isinstance(new[key], bool):
+                # Python considers True equal to 1, including inside vendor metadata.
+                if json.dumps(old[key], sort_keys=True) != json.dumps(new[key], sort_keys=True):
+                    fields.add(key)
+        if fields:
+            modified.append({"before": old, "after": new, "changed_fields": sorted(fields)})
+    return {
+        "added": [item for key, item in after.items() if key not in before],
+        "modified": modified,
+        "removed": [item for key, item in before.items() if key not in after],
+    }
+
+
+def cmd_read(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    data = load_canvas(canvas_path, create_if_missing=False)
+    nodes = data.get("nodes", [])
+    edges = data.get("edges", [])
+
+    prev = None if args.full or args.reset else load_snapshot(canvas_path)
+
+    if prev is None:
+        if args.json:
+            print(json.dumps({**data, "mode": "full"}, ensure_ascii=False))
+        else:
+            print(f"=== FULL CANVAS READ: {canvas_path.name} ===")
+            if not nodes and not edges:
+                print("(Canvas is empty)")
+            else:
+                for n in nodes:
+                    print(format_node_full(n, nodes))
+                if edges:
+                    print("\n-- Edges --")
+                    for e in edges:
+                        lbl = f' "{e.get("label")}"' if e.get("label") else ""
+                        print(
+                            f"  [{e.get('id')}] {e.get('fromNode')} ({e.get('fromSide', '?')}) --> "
+                            f"{e.get('toNode')} ({e.get('toSide', '?')}){lbl}"
+                        )
+    else:
+        node_diff = diff_records(prev["nodes"], nodes)
+        edge_diff = diff_records(prev["edges"], edges)
+        if args.json:
+            print(json.dumps({"mode": "diff", "nodes": node_diff, "edges": edge_diff}, ensure_ascii=False))
+        else:
+            print_canvas_diff(canvas_path, nodes, node_diff, edge_diff)
+
+    if not args.json and not args.diff_only:
+        print()
+        print(format_spatial_index(data))
+
+    if not args.peek:
+        save_snapshot(canvas_path, data)
+
+
+def print_canvas_diff(canvas_path: Path, nodes: List[Dict[str, Any]],
+                      node_diff: Dict[str, Any], edge_diff: Dict[str, Any]) -> None:
+    added_n, modified_n, removed_n = node_diff["added"], node_diff["modified"], node_diff["removed"]
+    added_e, modified_e, removed_e = edge_diff["added"], edge_diff["modified"], edge_diff["removed"]
+    print(f"=== CANVAS DIFF SINCE LAST READ: {canvas_path.name} ===")
+    if not any(node_diff.values()) and not any(edge_diff.values()):
+        print("No changes since last read.")
+        return
+
+    if added_n:
+        print(f"\n+ ADDED NODES ({len(added_n)}):")
+        for n in added_n:
+            print("  + " + format_node_full(n, nodes).replace("\n", "\n    "))
+    if modified_n:
+        print(f"\n~ MODIFIED NODES ({len(modified_n)}):")
+        for change in modified_n:
+            cn = change["after"]
+            changes = change["changed_fields"]
+            old = change["before"]
+            details = []
+            for key in changes:
+                if key == "color":
+                    details.append(f"color:{format_color(old.get(key))}->{format_color(cn.get(key))}")
+                elif key in ("x", "y", "width", "height"):
+                    details.append(f"{key}:{old.get(key)}->{cn.get(key)}")
+                else:
+                    details.append(key)
+            chg_str = ", ".join(details)
+            print(f"  ~ [{cn['id']}] changed ({chg_str}):")
+            if any(f in changes for f in ("type", "text", "file", "subpath", "url", "label")):
+                print("    " + format_node_full(cn, nodes).replace("\n", "\n    "))
+    if removed_n:
+        print(f"\n- REMOVED NODES ({len(removed_n)}):")
+        for n in removed_n:
+            print(f"  - [{n.get('id')}] ({n.get('type')}) — {first_line_preview(n)}")
+    if added_e:
+        print(f"\n+ ADDED EDGES ({len(added_e)}):")
+        for e in added_e:
+            lbl = f' "{e.get("label")}"' if e.get("label") else ""
+            print(f"  + [{e.get('id')}] {e.get('fromNode')} --> {e.get('toNode')}{lbl}")
+    if modified_e:
+        print(f"\n~ MODIFIED EDGES ({len(modified_e)}):")
+        for change in modified_e:
+            ce = change["after"]
+            fields = ", ".join(change["changed_fields"])
+            lbl = f' "{ce.get("label")}"' if ce.get("label") else ""
+            print(
+                f"  ~ [{ce.get('id')}] changed ({fields}): {ce.get('fromNode')} ({ce.get('fromSide', '?')}) --> "
+                f"{ce.get('toNode')} ({ce.get('toSide', '?')}){lbl}"
+            )
+    if removed_e:
+        print(f"\n- REMOVED EDGES ({len(removed_e)}):")
+        for e in removed_e:
+            print(f"  - [{e.get('id')}] {e.get('fromNode')} --> {e.get('toNode')}")
+
+
+def cmd_get(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    data = load_canvas(canvas_path)
+    nodes = data.get("nodes", [])
+    edges = data.get("edges", [])
+
+    targets = [resolve_id(nodes, qid) for qid in args.ids]
+    if args.json:
+        selected = {n["id"]: n for n in targets}
+        for group in targets:
+            if group.get("type") == "group":
+                for card in nodes:
+                    if card.get("type") != "group" and is_inside_group(card, group):
+                        selected.setdefault(card["id"], card)
+        incident = [e for e in edges if e.get("fromNode") in selected or e.get("toNode") in selected]
+        print(json.dumps({"nodes": list(selected.values()), "edges": incident}, ensure_ascii=False))
+        return
+
+    for target in targets:
+        tid = target["id"]
+        print("========================================")
+        print(format_node_full(target, nodes))
+
+        inc = [e for e in edges if e.get("toNode") == tid]
+        out = [e for e in edges if e.get("fromNode") == tid]
+        if inc:
+            print("  Incoming Edges:")
+            for e in inc:
+                lbl = f' "{e.get("label")}"' if e.get("label") else ""
+                print(f"    [{e.get('id')}] from {e.get('fromNode')}{lbl}")
+        if out:
+            print("  Outgoing Edges:")
+            for e in out:
+                lbl = f' "{e.get("label")}"' if e.get("label") else ""
+                print(f"    [{e.get('id')}] to {e.get('toNode')}{lbl}")
+
+        if target.get("type") == "group":
+            members = [n for n in nodes if n.get("type") != "group" and is_inside_group(n, target)]
+            print(f"\n  --- Group Members ({len(members)}) ---")
+            for m in members:
+                print("  " + format_node_full(m, nodes).replace("\n", "\n  "))
+
+
+def find_non_overlapping_pos(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    direction: str,
+    gap: int,
+    nodes: List[Dict[str, Any]],
+    ignore_ids: Optional[Set[str]] = None,
+    include_groups: bool = True,
+    group_padding: int = DEFAULT_GROUP_GAP,
+    is_group: bool = False,
+    card_padding: Optional[int] = None,
+) -> Tuple[int, int]:
+    """Shift (x, y) along direction if it overlaps any existing card (and optionally groups)."""
+    ignore = ignore_ids or set()
+    obstacles = [
+        n
+        for n in nodes
+        if n.get("id") not in ignore and (include_groups or n.get("type") != "group")
+    ]
+    eff_card_padding = card_padding if card_padding is not None else (12 if gap >= 12 else gap)
+
+    step_dx, step_dy = 0, 0
+    if direction in ("right", "r"):
+        # When placing to the right of a target that already has a right neighbor,
+        # stacking vertically (downward) is usually cleaner for branching, unless it's a chain.
+        step_dx, step_dy = 0, h + gap
+    elif direction in ("left", "l"):
+        step_dx, step_dy = 0, h + gap
+    elif direction in ("above", "up", "a", "u"):
+        step_dx, step_dy = w + gap, 0
+    else:  # below / down
+        step_dx, step_dy = 0, h + gap
+
+    curr_x, curr_y = x, y
+    for _ in range(200):
+        collision: Optional[Tuple[Dict[str, Any], int]] = None
+        for c in obstacles:
+            cr = (c.get("x", 0), c.get("y", 0), c.get("width", 0), c.get("height", 0))
+            if is_group or c.get("type") == "group":
+                pad = group_padding
+                step_gap = group_padding
+            else:
+                pad = eff_card_padding
+                step_gap = gap
+            if rects_overlap((curr_x, curr_y, w, h), cr, padding=pad):
+                collision = (c, step_gap)
+                break
+        if not collision:
+            return curr_x, curr_y
+        c, step_gap = collision
+        if step_dy > 0:
+            curr_y = c.get("y", 0) + c.get("height", 0) + step_gap
+        elif step_dy < 0:
+            curr_y = c.get("y", 0) - h - step_gap
+        elif step_dx > 0:
+            curr_x = c.get("x", 0) + c.get("width", 0) + step_gap
+        else:
+            curr_y += h + step_gap
+    return curr_x, curr_y
+
+
+def expand_group_to_fit_members(
+    group: Dict[str, Any],
+    nodes: List[Dict[str, Any]],
+    extra_node: Optional[Dict[str, Any]] = None,
+) -> bool:
+    members = [n for n in nodes if n.get("type") != "group" and is_inside_group(n, group)]
+    nested = [n for n in nodes if n.get("type") == "group" and is_group_nested_in(n, group)]
+    members.extend(nested)
+    if extra_node and extra_node not in members:
+        members.append(extra_node)
+    if not members:
+        return False
+    pad_x = 24
+    pad_top = 48
+    pad_bottom = 24
+    min_x = min(m.get("x", 0) for m in members)
+    min_y = min(m.get("y", 0) for m in members)
+    max_x = max(m.get("x", 0) + m.get("width", 0) for m in members)
+    max_y = max(m.get("y", 0) + m.get("height", 0) for m in members)
+
+    old = (group.get("x", 0), group.get("y", 0), group.get("width", 0), group.get("height", 0))
+    gx = min(old[0], min_x - pad_x)
+    gy = min(old[1], min_y - pad_top)
+    gw = max(old[0] + old[2], max_x + pad_x) - gx
+    gh = max(old[1] + old[3], max_y + pad_bottom) - gy
+    new = (int(gx), int(gy), int(gw), int(gh))
+    group["x"], group["y"], group["width"], group["height"] = new
+    return new != old
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    if args.width is not None and args.width <= 0:
+        raise ValueError(f"--width must be positive (got {args.width})")
+    if args.height is not None and args.height <= 0:
+        raise ValueError(f"--height must be positive (got {args.height})")
+    # Determine text payload before reading the canvas so blocking stdin cannot hold stale state.
+    text_content: Optional[str] = None
+    if args.stdin:
+        text_content = sys.stdin.read()
+    elif args.text is not None:
+        text_content = unescape_cli_text(args.text, raw=args.raw)
+
+    data, base_rev = load_canvas_with_rev(canvas_path, create_if_missing=True)
+    nodes = data["nodes"]
+    edges = data["edges"]
+
+    if args.file:
+        ntype = "file"
+        default_w, default_h = 360, 260
+    elif args.url:
+        ntype = "link"
+        default_w, default_h = 360, 160
+    else:
+        ntype = "text"
+        if text_content is None:
+            raise ValueError("Provide --text '...', --stdin, --file '...', or --url '...'")
+        default_w, default_h = estimate_text_dimensions(text_content, args.width, args.height)
+
+    w = args.width if args.width is not None else default_w
+    h = args.height if args.height is not None else default_h
+    direction = (args.dir or "below").lower()
+    explicit_gap = args.gap is not None
+    gap = args.gap if explicit_gap else DEFAULT_CARD_GAP
+    eff_top_card_gap = args.gap if explicit_gap else DEFAULT_TOP_CARD_GAP
+    eff_group_gap = args.gap if explicit_gap else DEFAULT_GROUP_GAP
+    if args.label and not explicit_gap:
+        if direction in ("right", "left", "r", "l"):
+            label_gap = len(args.label) * 9 + 60
+        else:
+            # Vertical edges wrap label text (~32 chars/line), so scale by line height
+            label_lines = max(1, math.ceil(len(args.label) / 32))
+            label_gap = label_lines * 24 + 60
+        gap = max(gap, label_gap)
+        eff_top_card_gap = max(eff_top_card_gap, label_gap)
+        eff_group_gap = max(eff_group_gap, label_gap)
+
+    target_node: Optional[Dict[str, Any]] = None
+    inside_group: Optional[Dict[str, Any]] = None
+
+    if args.inside:
+        inside_group = resolve_id(nodes, args.inside, "group")
+        if inside_group.get("type") != "group":
+            raise ValueError(f"Node [{inside_group['id']}] is not a group.")
+
+    if args.near:
+        target_node = resolve_id(nodes, args.near, "node")
+
+    if args.x is not None and args.y is not None:
+        x, y = args.x, args.y
+    elif target_node is not None:
+        t_grp = find_containing_group(target_node, nodes)
+        # If target_node is inside a group (and --inside wasn't explicitly something else), keep new card in that group
+        if inside_group is None and not args.outside_group and t_grp and direction in ("below", "down", "b", "d"):
+            inside_group = t_grp
+
+        tx, ty, tw, th = (
+            target_node.get("x", 0),
+            target_node.get("y", 0),
+            target_node.get("width", 0),
+            target_node.get("height", 0),
+        )
+        if target_node.get("type") == "group":
+            place_gap = eff_group_gap
+        elif inside_group is not None:
+            place_gap = gap
+        else:
+            place_gap = eff_top_card_gap
+        if direction in ("right", "r"):
+            x, y = tx + tw + place_gap, ty
+        elif direction in ("left", "l"):
+            x, y = tx - w - place_gap, ty
+        elif direction in ("above", "up", "a", "u"):
+            x, y = tx, ty - h - place_gap
+        else:  # below / down
+            x, y = tx, ty + th + place_gap
+
+        # When branching outside the target card's group, clear the enclosing group frame directly along direction.
+        if inside_group is None and t_grp is not None:
+            gx, gy, gw, gh = (
+                t_grp.get("x", 0),
+                t_grp.get("y", 0),
+                t_grp.get("width", 0),
+                t_grp.get("height", 0),
+            )
+            if direction in ("right", "r"):
+                x = max(x, gx + gw + eff_group_gap)
+            elif direction in ("left", "l"):
+                x = min(x, gx - w - eff_group_gap)
+            elif direction in ("above", "up", "a", "u"):
+                y = min(y, gy - h - eff_group_gap)
+            else:
+                y = max(y, gy + gh + eff_group_gap)
+
+        if not args.no_avoid:
+            if inside_group is not None:
+                x, y = find_non_overlapping_pos(
+                    x,
+                    y,
+                    w,
+                    h,
+                    direction,
+                    gap,
+                    nodes,
+                    include_groups=False,
+                )
+            else:
+                x, y = find_non_overlapping_pos(
+                    x,
+                    y,
+                    w,
+                    h,
+                    direction,
+                    eff_top_card_gap,
+                    nodes,
+                    include_groups=True,
+                    group_padding=eff_group_gap,
+                    card_padding=eff_top_card_gap,
+                )
+
+    elif inside_group is not None:
+        gx, gy, gw = (
+            inside_group.get("x", 0),
+            inside_group.get("y", 0),
+            inside_group.get("width", 0),
+        )
+        members = [n for n in nodes if n.get("type") != "group" and is_inside_group(n, inside_group)]
+        pad_x, pad_top = 24, 52
+        # Fit width inside group if width wasn't explicitly overridden
+        if args.width is None and gw - 2 * pad_x >= 180:
+            w = min(w, gw - 2 * pad_x)
+            if ntype == "text" and text_content is not None and args.height is None:
+                w, h = estimate_text_dimensions(text_content, w, None)
+        if not members:
+            x, y = gx + pad_x, gy + pad_top
+        else:
+            max_bottom = max(m.get("y", 0) + m.get("height", 0) for m in members)
+            first_x = min(m.get("x", 0) for m in members)
+            x, y = first_x, max_bottom + 20
+        if not args.no_avoid:
+            x, y = find_non_overlapping_pos(x, y, w, h, "below", 20, nodes, include_groups=False)
+    else:
+        # Place in clean open space
+        if not nodes:
+            x, y = 0, 0
+        else:
+            max_x = max(n.get("x", 0) + n.get("width", 0) for n in nodes)
+            min_y = min(n.get("y", 0) for n in nodes)
+            x, y = max_x + eff_group_gap, min_y
+
+    new_node: Dict[str, Any] = {
+        "id": gen_id(),
+        "type": ntype,
+        "x": int(x),
+        "y": int(y),
+        "width": int(w),
+        "height": int(h),
+    }
+
+    if ntype == "text":
+        new_node["text"] = text_content or ""
+    elif ntype == "file":
+        new_node["file"] = args.file
+        if args.subpath:
+            sub = args.subpath if args.subpath.startswith("#") else f"#{args.subpath}"
+            new_node["subpath"] = sub
+    elif ntype == "link":
+        new_node["url"] = args.url
+
+    col = normalize_color(args.color)
+    if col:
+        new_node["color"] = col
+
+    nodes.append(new_node)
+
+    if inside_group is not None:
+        expanded = expand_group_to_fit_members(inside_group, nodes, extra_node=new_node)
+        if expanded and not args.no_avoid:
+            resolve_top_level_overlaps(
+                nodes,
+                group_gap=eff_group_gap,
+                card_gap=DEFAULT_TOP_CARD_GAP,
+                only_if_involving={inside_group["id"]},
+            )
+
+    created_edges: List[Dict[str, Any]] = []
+
+    # Handle automatic linking
+    link_from_node: Optional[Dict[str, Any]] = None
+    link_to_node: Optional[Dict[str, Any]] = None
+
+    if args.link and target_node is not None:
+        link_from_node = target_node
+        link_to_node = new_node
+    if args.link_from:
+        link_from_node = resolve_id(nodes, args.link_from, "node")
+        link_to_node = new_node
+    if args.link_to:
+        link_from_node = new_node
+        link_to_node = resolve_id(nodes, args.link_to, "node")
+
+    if link_from_node and link_to_node:
+        fs, ts = compute_best_sides(link_from_node, link_to_node)
+        edge: Dict[str, Any] = {
+            "id": gen_id(),
+            "fromNode": link_from_node["id"],
+            "fromSide": fs,
+            "toNode": link_to_node["id"],
+            "toSide": ts,
+        }
+        if args.label:
+            edge["label"] = args.label
+        if args.edge_color:
+            ecol = normalize_color(args.edge_color)
+            if ecol:
+                edge["color"] = ecol
+        edges.append(edge)
+        created_edges.append(edge)
+
+    save_canvas(canvas_path, data, expected_rev=base_rev)
+
+    if getattr(args, "json", False):
+        print(json.dumps({"id": new_node["id"], "type": ntype, "node": new_node, "edges": created_edges}, ensure_ascii=False))
+        return
+
+    print(f"ADDED [{new_node['id']}] ({ntype}) @ ({new_node['x']},{new_node['y']} {new_node['width']}x{new_node['height']}) — {first_line_preview(new_node)}")
+    for e in created_edges:
+        lbl = f' "{e.get("label")}"' if e.get("label") else ""
+        print(f"LINKED [{e['id']}] {e['fromNode']} ({e['fromSide']}) --> {e['toNode']} ({e['toSide']}){lbl}")
+
+
+def toggle_checkbox_in_text(text: str, pattern: str, check: bool) -> Tuple[str, int]:
+    """Toggle markdown checkbox `- [ ]` or `- [x]` matching substring or 1-based index (skips fenced code)."""
+    lines = text.split("\n")
+    box_regex = re.compile(r"^(\s*[-*+]\s*\[)([ xX])(\]\s*)(.*)$")
+    fence_regex = re.compile(r"^\s*(`{3,}|~{3,})")
+    target_char = "x" if check else " "
+
+    idx_match = int(pattern) if pattern.isdigit() else None
+    box_count = 0
+    changed = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    new_lines: List[str] = []
+    for line in lines:
+        fm = fence_regex.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and len(line.strip()) == len(marker):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            new_lines.append(line)
+            continue
+
+        if not in_fence:
+            m = box_regex.match(line)
+            if m:
+                box_count += 1
+                prefix, state, mid, rest = m.groups()
+                matched = False
+                if idx_match is not None and box_count == idx_match:
+                    matched = True
+                elif idx_match is None and pattern.lower() in rest.lower():
+                    matched = True
+                if matched:
+                    line = f"{prefix}{target_char}{mid}{rest}"
+                    changed += 1
+        new_lines.append(line)
+    return "\n".join(new_lines), changed
+
+
+UPDATE_FIELDS = {
+    "text": ("text", "stdin", "append", "prepend", "check", "uncheck", "raw", "no_resize"),
+    "file": ("file", "subpath"),
+    "link": ("url",),
+    "group": ("label",),
+}
+
+
+def cmd_update(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    if args.width is not None and args.width <= 0:
+        raise ValueError(f"--width must be positive (got {args.width})")
+    if args.height is not None and args.height <= 0:
+        raise ValueError(f"--height must be positive (got {args.height})")
+    data, base_rev = load_canvas_with_rev(canvas_path)
+    nodes = data["nodes"]
+    node = resolve_id(nodes, args.id, "node")
+    ntype = node.get("type", "text")
+    for required_type, flags in UPDATE_FIELDS.items():
+        if required_type == ntype:
+            continue
+        for flag in flags:
+            value = getattr(args, flag)
+            if value is not None and value is not False:
+                option = "--" + flag.replace("_", "-")
+                raise ValueError(f"{option} requires a {required_type} node, got {ntype} [{node['id']}]")
+
+    text_changed = False
+    # Collect enclosing group and ancestor groups BEFORE any width/height mutation
+    # so resizing (explicit or automatic) never breaks parent lookup.
+    ancestor_chain: List[Dict[str, Any]] = []
+    seen_groups: Set[str] = set()
+    curr_anc: Dict[str, Any] = node
+    grp_lookup = find_containing_group(curr_anc, nodes)
+    while grp_lookup and grp_lookup.get("id") not in seen_groups:
+        ancestor_chain.append(grp_lookup)
+        seen_groups.add(grp_lookup["id"])
+        curr_anc = grp_lookup
+        candidates = [
+            g for g in nodes
+            if g.get("type") == "group"
+            and g.get("id") != curr_anc.get("id")
+            and g.get("id") not in seen_groups
+            and is_group_nested_in(curr_anc, g)
+        ]
+        grp_lookup = min(candidates, key=lambda g: g.get("width", 0) * g.get("height", 0)) if candidates else None
+
+    if args.stdin:
+        node["text"] = sys.stdin.read()
+        text_changed = True
+    elif args.text is not None:
+        node["text"] = unescape_cli_text(args.text, raw=args.raw)
+        text_changed = True
+
+    if args.append is not None:
+        app = unescape_cli_text(args.append, raw=args.raw)
+        curr = node.get("text", "")
+        sep = "\n" if curr and not curr.endswith("\n") and not app.startswith("\n") else ""
+        node["text"] = curr + sep + app
+        text_changed = True
+
+    if args.prepend is not None:
+        prep = unescape_cli_text(args.prepend, raw=args.raw)
+        curr = node.get("text", "")
+        sep = "\n" if curr and not prep.endswith("\n") and not curr.startswith("\n") else ""
+        node["text"] = prep + sep + curr
+        text_changed = True
+
+    if args.check is not None:
+        new_t, cnt = toggle_checkbox_in_text(node.get("text", ""), args.check, True)
+        if cnt == 0:
+            raise ValueError(f"No checkbox matching '{args.check}' found in node [{node['id']}]")
+        node["text"] = new_t
+        text_changed = True
+
+    if args.uncheck is not None:
+        new_t, cnt = toggle_checkbox_in_text(node.get("text", ""), args.uncheck, False)
+        if cnt == 0:
+            raise ValueError(f"No checkbox matching '{args.uncheck}' found in node [{node['id']}]")
+        node["text"] = new_t
+        text_changed = True
+
+    if args.label is not None:
+        node["label"] = args.label
+    if args.file is not None:
+        node["file"] = args.file
+    if args.subpath is not None:
+        if args.subpath == "":
+            node.pop("subpath", None)
+        else:
+            node["subpath"] = args.subpath if args.subpath.startswith("#") else f"#{args.subpath}"
+    if args.url is not None:
+        node["url"] = args.url
+
+    if args.color is not None:
+        col = normalize_color(args.color)
+        if col is None:
+            node.pop("color", None)
+        else:
+            node["color"] = col
+
+    if args.x is not None:
+        node["x"] = args.x
+    if args.y is not None:
+        node["y"] = args.y
+    if args.width is not None:
+        node["width"] = args.width
+    if args.height is not None:
+        node["height"] = args.height
+
+    size_changed = (args.width is not None) or (args.height is not None)
+    if text_changed and ntype == "text" and not args.no_resize and args.height is None:
+        _, est_h = estimate_text_dimensions(node.get("text", ""), node.get("width", 300), None)
+        node["height"] = est_h
+        size_changed = True
+
+    if size_changed and ancestor_chain:
+        child_ref: Dict[str, Any] = node
+        for anc in ancestor_chain:
+            expand_group_to_fit_members(anc, nodes, extra_node=child_ref)
+            child_ref = anc
+
+    save_canvas(canvas_path, data, expected_rev=base_rev)
+    print(f"UPDATED [{node['id']}] ({ntype}, color:{format_color(node.get('color'))}) @ ({node['x']},{node['y']} {node['width']}x{node['height']}) — {first_line_preview(node)}")
+
+
+def cmd_link(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    data, base_rev = load_canvas_with_rev(canvas_path)
+    nodes = data["nodes"]
+    edges = data["edges"]
+
+    from_node = resolve_id(nodes, args.from_node, "node")
+    to_node = resolve_id(nodes, args.to_node, "node")
+
+    auto_fs, auto_ts = compute_best_sides(from_node, to_node)
+    fs = args.from_side or auto_fs
+    ts = args.to_side or auto_ts
+
+    # Check if edge already exists between these two nodes
+    existing = next(
+        (e for e in edges if e.get("fromNode") == from_node["id"] and e.get("toNode") == to_node["id"]),
+        None,
+    )
+    if existing:
+        existing["fromSide"] = fs
+        existing["toSide"] = ts
+        if args.label is not None:
+            if args.label == "":
+                existing.pop("label", None)
+            else:
+                existing["label"] = args.label
+        if args.color is not None:
+            col = normalize_color(args.color)
+            if col is None:
+                existing.pop("color", None)
+            else:
+                existing["color"] = col
+        if args.bidirectional:
+            existing["fromEnd"] = "arrow"
+            existing["toEnd"] = "arrow"
+        edge = existing
+        action = "UPDATED EDGE"
+    else:
+        edge = {
+            "id": gen_id(),
+            "fromNode": from_node["id"],
+            "fromSide": fs,
+            "toNode": to_node["id"],
+            "toSide": ts,
+        }
+        if args.label:
+            edge["label"] = args.label
+        if args.color:
+            col = normalize_color(args.color)
+            if col:
+                edge["color"] = col
+        if args.bidirectional:
+            edge["fromEnd"] = "arrow"
+            edge["toEnd"] = "arrow"
+        edges.append(edge)
+        action = "LINKED"
+
+    save_canvas(canvas_path, data, expected_rev=base_rev)
+    lbl = f' "{edge.get("label")}"' if edge.get("label") else ""
+    print(f"{action} [{edge['id']}] {edge['fromNode']} ({edge['fromSide']}) --> {edge['toNode']} ({edge['toSide']}){lbl}")
+
+
+def cmd_unlink(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    data, base_rev = load_canvas_with_rev(canvas_path)
+    nodes = data["nodes"]
+    edges = data["edges"]
+
+    removed: List[Dict[str, Any]] = []
+    if args.id is not None:
+        target_e = resolve_id(edges, args.id, "edge")
+        edges.remove(target_e)
+        removed.append(target_e)
+    elif args.from_node and args.to_node:
+        fn = resolve_id(nodes, args.from_node, "node")["id"]
+        tn = resolve_id(nodes, args.to_node, "node")["id"]
+        keep = []
+        for e in edges:
+            if e.get("fromNode") == fn and e.get("toNode") == tn:
+                removed.append(e)
+            elif args.bidirectional and e.get("fromNode") == tn and e.get("toNode") == fn:
+                removed.append(e)
+            else:
+                keep.append(e)
+        data["edges"] = keep
+    else:
+        raise ValueError("Provide either --id <edge_id> or both --from <node_id> and --to <node_id>.")
+
+    if not removed:
+        print("No matching edge found to remove.")
+        return
+
+    save_canvas(canvas_path, data, expected_rev=base_rev)
+    for e in removed:
+        print(f"UNLINKED [{e['id']}] {e.get('fromNode')} --> {e.get('toNode')}")
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    data, base_rev = load_canvas_with_rev(canvas_path)
+    nodes = data["nodes"]
+    edges = data["edges"]
+
+    to_remove_ids: Set[str] = set()
+    for qid in args.ids:
+        target = resolve_id(nodes, qid, "node")
+        to_remove_ids.add(target["id"])
+        if target.get("type") == "group" and args.with_contents:
+            for n in nodes:
+                if n.get("type") != "group" and is_inside_group(n, target):
+                    to_remove_ids.add(n["id"])
+
+    removed_nodes = [n for n in nodes if n.get("id") in to_remove_ids]
+    data["nodes"] = [n for n in nodes if n.get("id") not in to_remove_ids]
+
+    removed_edges = [
+        e for e in edges if e.get("fromNode") in to_remove_ids or e.get("toNode") in to_remove_ids
+    ]
+    data["edges"] = [
+        e for e in edges if e.get("fromNode") not in to_remove_ids and e.get("toNode") not in to_remove_ids
+    ]
+
+    save_canvas(canvas_path, data, expected_rev=base_rev)
+    for n in removed_nodes:
+        print(f"REMOVED NODE [{n['id']}] ({n.get('type')}) — {first_line_preview(n)}")
+    for e in removed_edges:
+        print(f"REMOVED EDGE [{e['id']}] {e.get('fromNode')} --> {e.get('toNode')}")
+
+
+def pack_nodes_in_group(
+    group: Dict[str, Any],
+    members: List[Dict[str, Any]],
+    mode: str = "stack",
+    cols: int = 2,
+    gap: int = 24,
+) -> None:
+    """Neatly arrange member cards inside a group and resize the group frame snugly."""
+    pad_x = 24
+    pad_top = 52
+    pad_bottom = 24
+
+    gx, gy = group.get("x", 0), group.get("y", 0)
+    if not members:
+        return
+
+    # Sort members naturally by current (y, x)
+    members.sort(key=lambda m: (m.get("y", 0), m.get("x", 0)))
+
+    if mode == "stack":
+        curr_y = gy + pad_top
+        target_w = max(m.get("width", 280) for m in members)
+        for m in members:
+            m["x"] = gx + pad_x
+            m["y"] = curr_y
+            m["width"] = target_w
+            if m.get("type") == "text":
+                _, m["height"] = estimate_text_dimensions(m.get("text", ""), target_w, None)
+            curr_y += m["height"] + gap
+        group["width"] = target_w + 2 * pad_x
+        group["height"] = (curr_y - gap) - gy + pad_bottom
+
+    elif mode == "row":
+        curr_x = gx + pad_x
+        max_h = 0
+        for m in members:
+            m["x"] = curr_x
+            m["y"] = gy + pad_top
+            curr_x += m.get("width", 280) + gap
+            max_h = max(max_h, m.get("height", 100))
+        group["width"] = (curr_x - gap) - gx + pad_x
+        group["height"] = pad_top + max_h + pad_bottom
+
+    else:  # grid
+        c = max(1, cols)
+        col_w = max(m.get("width", 280) for m in members)
+        curr_y = gy + pad_top
+        max_right = gx + pad_x
+        for row_start in range(0, len(members), c):
+            row_items = members[row_start : row_start + c]
+            row_h = 0
+            for idx, m in enumerate(row_items):
+                m["x"] = gx + pad_x + idx * (col_w + gap)
+                m["y"] = curr_y
+                m["width"] = col_w
+                if m.get("type") == "text":
+                    _, m["height"] = estimate_text_dimensions(m.get("text", ""), col_w, None)
+                row_h = max(row_h, m["height"])
+                max_right = max(max_right, m["x"] + m["width"])
+            curr_y += row_h + gap
+        group["width"] = (max_right - gx) + pad_x
+        group["height"] = (curr_y - gap) - gy + pad_bottom
+
+
+def cmd_group(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    data, base_rev = load_canvas_with_rev(canvas_path, create_if_missing=True)
+    nodes = data["nodes"]
+    edges = data["edges"]
+    group_gap = args.gap if args.gap is not None else args.group_gap
+
+    raw_ids = [s.strip() for s in (args.wrap or args.ids or "").split(",") if s.strip()]
+
+    # Mode 1: Move existing cards into an existing group and pack them
+    if args.into:
+        grp = resolve_id(nodes, args.into, "group")
+        if grp.get("type") != "group":
+            raise ValueError(f"Node [{grp['id']}] is not a group.")
+        if not raw_ids:
+            raise ValueError("Provide --ids id1,id2,... to move into the group.")
+        target_cards = [resolve_id(nodes, qid, "node") for qid in raw_ids]
+        existing_members = [
+            n for n in nodes if n.get("type") != "group" and is_inside_group(n, grp) and n not in target_cards
+        ]
+        all_members = existing_members + target_cards
+        pack_nodes_in_group(grp, all_members, mode=args.mode, cols=args.cols, gap=20)
+        nudges = resolve_top_level_overlaps(
+            nodes, group_gap=group_gap, card_gap=DEFAULT_TOP_CARD_GAP, only_if_involving={grp["id"]}
+        )
+        if nudges:
+            refresh_all_edge_sides(nodes, edges)
+        save_canvas(canvas_path, data, expected_rev=base_rev)
+        if getattr(args, "json", False):
+            print(json.dumps({"id": grp["id"], "mode": "into", "group": grp, "moved": [c["id"] for c in target_cards]}, ensure_ascii=False))
+            return
+        print(
+            f'GROUPED {len(target_cards)} cards into [{grp["id"]}] "{grp.get("label", "")}" '
+            f'@ ({grp["x"]},{grp["y"]} {grp["width"]}x{grp["height"]})'
+        )
+        return
+
+    # Mode 2: Wrap existing cards in a new group frame
+    if args.wrap:
+        if not raw_ids:
+            raise ValueError("Provide at least one node ID to --wrap.")
+        targets = [resolve_id(nodes, qid, "node") for qid in raw_ids]
+        pad_x, pad_top, pad_bottom = 28, 52, 28
+        min_x = min(t.get("x", 0) for t in targets)
+        min_y = min(t.get("y", 0) for t in targets)
+        max_x = max(t.get("x", 0) + t.get("width", 0) for t in targets)
+        max_y = max(t.get("y", 0) + t.get("height", 0) for t in targets)
+
+        grp_node: Dict[str, Any] = {
+            "id": gen_id(),
+            "type": "group",
+            "x": int(min_x - pad_x),
+            "y": int(min_y - pad_top),
+            "width": int((max_x - min_x) + 2 * pad_x),
+            "height": int((max_y - min_y) + pad_top + pad_bottom),
+            "label": args.label or "Group",
+        }
+        col = normalize_color(args.color)
+        if col:
+            grp_node["color"] = col
+        nodes.insert(0, grp_node)
+        if args.tidy:
+            pack_nodes_in_group(grp_node, targets, mode=args.mode, cols=args.cols, gap=20)
+        nudges = resolve_top_level_overlaps(
+            nodes, group_gap=group_gap, card_gap=DEFAULT_TOP_CARD_GAP, only_if_involving={grp_node["id"]}
+        )
+        if nudges:
+            refresh_all_edge_sides(nodes, edges)
+        save_canvas(canvas_path, data, expected_rev=base_rev)
+        if getattr(args, "json", False):
+            print(json.dumps({"id": grp_node["id"], "mode": "wrap", "group": grp_node, "wrapped": [t["id"] for t in targets]}, ensure_ascii=False))
+            return
+        extra = f" (de-overlapped {nudges})" if nudges else ""
+        print(
+            f'WRAPPED {len(targets)} nodes in GROUP [{grp_node["id"]}] "{grp_node["label"]}" '
+            f'@ ({grp_node["x"]},{grp_node["y"]} {grp_node["width"]}x{grp_node["height"]}){extra}'
+        )
+        return
+
+    # Mode 3: Create a new empty group frame
+    if args.width is not None and args.width <= 0:
+        raise ValueError(f"--width must be positive (got {args.width})")
+    if args.height is not None and args.height <= 0:
+        raise ValueError(f"--height must be positive (got {args.height})")
+    w = args.width if args.width is not None else 450
+    h = args.height if args.height is not None else 400
+    gap = group_gap
+    if args.x is not None and args.y is not None:
+        x, y = args.x, args.y
+    elif args.near:
+        t = resolve_id(nodes, args.near, "node")
+        direction = (args.dir or "right").lower()
+        tx, ty, tw, th = t.get("x", 0), t.get("y", 0), t.get("width", 0), t.get("height", 0)
+        if direction in ("right", "r"):
+            x, y = tx + tw + gap, ty
+        elif direction in ("left", "l"):
+            x, y = tx - w - gap, ty
+        elif direction in ("above", "up", "a", "u"):
+            x, y = tx, ty - h - gap
+        else:
+            x, y = tx, ty + th + gap
+        x, y = find_non_overlapping_pos(
+            x, y, w, h, direction, gap, nodes, include_groups=True, group_padding=gap, is_group=True
+        )
+    else:
+        if not nodes:
+            x, y = 0, 0
+        else:
+            max_x = max(n.get("x", 0) + n.get("width", 0) for n in nodes)
+            min_y = min(n.get("y", 0) for n in nodes)
+            x, y = max_x + gap, min_y
+
+    grp_node = {
+        "id": gen_id(),
+        "type": "group",
+        "x": int(x),
+        "y": int(y),
+        "width": int(w),
+        "height": int(h),
+        "label": args.label or "New Group",
+    }
+    col = normalize_color(args.color)
+    if col:
+        grp_node["color"] = col
+    nodes.insert(0, grp_node)
+    save_canvas(canvas_path, data, expected_rev=base_rev)
+    if getattr(args, "json", False):
+        print(json.dumps({"id": grp_node["id"], "mode": "create", "group": grp_node}, ensure_ascii=False))
+        return
+    print(
+        f'CREATED GROUP [{grp_node["id"]}] "{grp_node["label"]}" '
+        f'@ ({grp_node["x"]},{grp_node["y"]} {grp_node["width"]}x{grp_node["height"]})'
+    )
+
+
+def layout_tree_from_root(
+    root: Dict[str, Any],
+    nodes: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    direction: str = "right",
+    gap_x: int = 80,
+    gap_y: int = 36,
+) -> int:
+    """Arrange a connected tree starting from root cleanly without overlaps."""
+    node_map = {n["id"]: n for n in nodes if n.get("type") != "group"}
+    adj: Dict[str, List[str]] = {nid: [] for nid in node_map}
+    for e in edges:
+        fn, tn = e.get("fromNode"), e.get("toNode")
+        if fn in adj and tn in node_map and tn != fn:
+            adj[fn].append(tn)
+
+    visited: Set[str] = set()
+    order_children: Dict[str, List[str]] = {}
+
+    def build_dfs(uid: str) -> None:
+        visited.add(uid)
+        ch = []
+        for vid in adj.get(uid, []):
+            if vid not in visited:
+                visited.add(vid)
+                ch.append(vid)
+        order_children[uid] = ch
+        for vid in ch:
+            build_dfs(vid)
+
+    build_dfs(root["id"])
+
+    horizontal = direction.lower() in ("right", "r", "left", "l")
+    sign = -1 if direction.lower() in ("left", "l", "above", "up", "a", "u") else 1
+
+    # Compute subtree span along perpendicular axis
+    span_cache: Dict[str, int] = {}
+
+    def get_span(uid: str) -> int:
+        n = node_map[uid]
+        own = n.get("height", 100) if horizontal else n.get("width", 280)
+        ch = order_children.get(uid, [])
+        if not ch:
+            span_cache[uid] = own
+            return own
+        gap = gap_y if horizontal else gap_x
+        total_ch = sum(get_span(c) for c in ch) + gap * (len(ch) - 1)
+        res = max(own, total_ch)
+        span_cache[uid] = res
+        return res
+
+    get_span(root["id"])
+
+    def place(uid: str, primary_pos: int, perp_center: float) -> None:
+        n = node_map[uid]
+        w, h = n.get("width", 280), n.get("height", 100)
+        if horizontal:
+            n["x"] = int(primary_pos if sign > 0 else primary_pos - w)
+            n["y"] = int(round(perp_center - h / 2.0))
+        else:
+            n["y"] = int(primary_pos if sign > 0 else primary_pos - h)
+            n["x"] = int(round(perp_center - w / 2.0))
+
+        ch = order_children.get(uid, [])
+        if not ch:
+            return
+        gap_perp = gap_y if horizontal else gap_x
+        total_ch_span = sum(span_cache[c] for c in ch) + gap_perp * (len(ch) - 1)
+        curr_perp = perp_center - total_ch_span / 2.0
+
+        next_primary = (
+            (n["x"] + w + gap_x if sign > 0 else n["x"] - gap_x)
+            if horizontal
+            else (n["y"] + h + gap_y if sign > 0 else n["y"] - gap_y)
+        )
+
+        for c in ch:
+            c_span = span_cache[c]
+            place(c, next_primary, curr_perp + c_span / 2.0)
+            curr_perp += c_span + gap_perp
+
+    rx, ry, rw, rh = root.get("x", 0), root.get("y", 0), root.get("width", 280), root.get("height", 100)
+    if horizontal:
+        place(root["id"], rx if sign > 0 else rx + rw, ry + rh / 2.0)
+    else:
+        place(root["id"], ry if sign > 0 else ry + rh, rx + rw / 2.0)
+
+    return len(visited)
+
+
+def refresh_all_edge_sides(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]]) -> int:
+    node_map = {n["id"]: n for n in nodes}
+    updated = 0
+    for e in edges:
+        fn = node_map.get(e.get("fromNode", ""))
+        tn = node_map.get(e.get("toNode", ""))
+        if fn and tn:
+            fs, ts = compute_best_sides(fn, tn)
+            if e.get("fromSide") != fs or e.get("toSide") != ts:
+                e["fromSide"] = fs
+                e["toSide"] = ts
+                updated += 1
+    return updated
+
+
+def resolve_card_list_overlaps(cards: List[Dict[str, Any]], gap: int = 24, max_iters: int = 30) -> int:
+    """Resolve overlaps among a list of cards using monotonic positive shifts."""
+    if len(cards) < 2:
+        return 0
+    # Respect neatly packed 20px sibling spacing produced by `group`/`add --inside`
+    # by only triggering when cards overlap or sit closer than 12px.
+    trigger_gap = min(gap, 12)
+    nudges = 0
+    for _ in range(max_iters):
+        cards.sort(key=lambda c: (c.get("y", 0), c.get("x", 0), c.get("id", "")))
+        moved_any = False
+        for i in range(len(cards)):
+            for j in range(i + 1, len(cards)):
+                shift = _positive_shift_to_clear(cards[i], cards[j], req_gap=gap, trigger_gap=trigger_gap)
+                if shift is None:
+                    continue
+                target, dx, dy = shift
+                if dx != 0 or dy != 0:
+                    target["x"] = int(target.get("x", 0) + dx)
+                    target["y"] = int(target.get("y", 0) + dy)
+                    moved_any = True
+                    nudges += 1
+        if not moved_any:
+            break
+    return nudges
+
+
+def resolve_top_level_overlaps(
+    nodes: List[Dict[str, Any]],
+    group_gap: int = DEFAULT_GROUP_GAP,
+    card_gap: int = DEFAULT_TOP_CARD_GAP,
+    only_if_involving: Optional[Set[str]] = None,
+    max_iters: int = 50,
+) -> int:
+    """
+    De-overlap top-level groups and standalone cards, moving each group rigidly
+    together with all of its member cards and nested child groups.
+    """
+    units, members_map = get_top_level_items(nodes)
+    if len(units) < 2:
+        return 0
+
+    touched: Optional[Set[str]] = set(only_if_involving) if only_if_involving is not None else None
+    nudges = 0
+
+    for _ in range(max_iters):
+        units.sort(key=lambda u: (u.get("y", 0), u.get("x", 0), u.get("id", "")))
+        moved_any = False
+        for i in range(len(units)):
+            for j in range(i + 1, len(units)):
+                a, b = units[i], units[j]
+                aid, bid = a.get("id", ""), b.get("id", "")
+                if touched is not None and aid not in touched and bid not in touched:
+                    continue
+                req_gap = group_gap if (a.get("type") == "group" or b.get("type") == "group") else card_gap
+                shift = _positive_shift_to_clear(a, b, req_gap=req_gap)
+                if shift is None:
+                    continue
+                target, dx, dy = shift
+                if dx != 0 or dy != 0:
+                    translate_unit(target, members_map, dx, dy)
+                    if touched is not None:
+                        touched.add(target.get("id", ""))
+                    moved_any = True
+                    nudges += 1
+        if not moved_any:
+            break
+    return nudges
+
+
+def resolve_all_overlaps(nodes: List[Dict[str, Any]], gap: int = 24) -> int:
+    cards = [n for n in nodes if n.get("type") != "group"]
+    return resolve_card_list_overlaps(cards, gap=gap)
+
+
+def cmd_tidy(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    data, base_rev = load_canvas_with_rev(canvas_path)
+    nodes = data["nodes"]
+    edges = data["edges"]
+
+    summary: List[str] = []
+
+    if args.group:
+        grp = resolve_id(nodes, args.group, "group")
+        if grp.get("type") != "group":
+            raise ValueError(f"Node [{grp['id']}] is not a group.")
+        members = [n for n in nodes if n.get("type") != "group" and is_inside_group(n, grp)]
+        pack_nodes_in_group(grp, members, mode=args.mode, cols=args.cols, gap=args.gap)
+        summary.append(f'packed {len(members)} cards in group [{grp["id"]}] "{grp.get("label", "")}" ({args.mode})')
+    elif args.root:
+        root_node = resolve_id(nodes, args.root, "node")
+        cnt = layout_tree_from_root(root_node, nodes, edges, direction=args.dir, gap_x=80, gap_y=args.gap)
+        summary.append(f"arranged tree of {cnt} nodes from root [{root_node['id']}] ({args.dir})")
+    else:
+        # Whole-canvas tidy:
+        # 1) Pack or de-overlap member cards inside each group bottom-up & expand frames.
+        # 2) De-overlap top-level groups and standalone cards rigidly with generous group clearance.
+        groups = [n for n in nodes if n.get("type") == "group"]
+        groups.sort(key=lambda g: g.get("width", 0) * g.get("height", 0))
+        card_nudges = 0
+        for g in groups:
+            direct_cards = [
+                n
+                for n in nodes
+                if n.get("type") != "group"
+                and (cg := find_containing_group(n, nodes)) is not None
+                and cg.get("id") == g.get("id")
+            ]
+            if direct_cards:
+                if args.pack_groups:
+                    pack_nodes_in_group(g, direct_cards, mode=args.mode, cols=args.cols, gap=args.gap)
+                else:
+                    card_nudges += resolve_card_list_overlaps(direct_cards, gap=args.gap)
+            expand_group_to_fit_members(g, nodes)
+        top_nudges = resolve_top_level_overlaps(nodes, group_gap=args.group_gap, card_gap=args.top_card_gap)
+        if card_nudges:
+            summary.append(f"resolved {card_nudges} internal card overlaps")
+        if top_nudges:
+            summary.append(
+                f"resolved {top_nudges} top-level overlaps "
+                f"(group gap >= {args.group_gap}px, card gap >= {args.top_card_gap}px)"
+            )
+
+    edges_fixed = refresh_all_edge_sides(nodes, edges)
+    if edges_fixed:
+        summary.append(f"refreshed {edges_fixed} edge anchor sides")
+
+    save_canvas(canvas_path, data, expected_rev=base_rev)
+    msg = ", ".join(summary) if summary else "z-order and edge anchors verified clean"
+    print(f"TIDIED {canvas_path.name}: {msg} (use 'karta undo {canvas_path}' to revert)")
+
+
+def cmd_move(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    data, base_rev = load_canvas_with_rev(canvas_path)
+    nodes = data["nodes"]
+    edges = data["edges"]
+
+    target = resolve_id(nodes, args.id, "node")
+    tx, ty, tw, th = target.get("x", 0), target.get("y", 0), target.get("width", 0), target.get("height", 0)
+
+    if args.dx is not None or args.dy is not None:
+        dx = args.dx or 0
+        dy = args.dy or 0
+    elif args.near:
+        ref = resolve_id(nodes, args.near, "node")
+        rx, ry, rw, rh = ref.get("x", 0), ref.get("y", 0), ref.get("width", 0), ref.get("height", 0)
+        gap = args.gap
+        d = (args.dir or "right").lower()
+        if d in ("right", "r"):
+            nx, ny = rx + rw + gap, ry
+        elif d in ("left", "l"):
+            nx, ny = rx - tw - gap, ry
+        elif d in ("above", "up", "a", "u"):
+            nx, ny = rx, ry - th - gap
+        else:
+            nx, ny = rx, ry + rh + gap
+        dx, dy = nx - tx, ny - ty
+    elif args.x is not None and args.y is not None:
+        dx, dy = args.x - tx, args.y - ty
+    else:
+        raise ValueError("Provide --near <id> [--dir ...], or --dx/--dy, or --x/--y.")
+
+    moved_nodes: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+
+    def collect_subtree(n: Dict[str, Any]) -> None:
+        nid = n.get("id", "")
+        if nid in seen_ids:
+            return
+        seen_ids.add(nid)
+        moved_nodes.append(n)
+        if n.get("type") == "group":
+            for child in nodes:
+                cid = child.get("id", "")
+                if cid in seen_ids:
+                    continue
+                if child.get("type") == "group":
+                    if is_group_nested_in(child, n):
+                        collect_subtree(child)
+                elif is_inside_group(child, n):
+                    collect_subtree(child)
+
+    collect_subtree(target)
+
+    for m in moved_nodes:
+        m["x"] = int(m.get("x", 0) + dx)
+        m["y"] = int(m.get("y", 0) + dy)
+
+    refresh_all_edge_sides(nodes, edges)
+    save_canvas(canvas_path, data, expected_rev=base_rev)
+    print(
+        f"MOVED [{target['id']}] (+{len(moved_nodes) - 1} members) by ({dx},{dy}) -> "
+        f"({target['x']},{target['y']})"
+    )
+
+
+def cmd_undo(args: argparse.Namespace) -> None:
+    canvas_path = Path(args.canvas)
+    base_rev = current_file_rev(canvas_path)
+    entry = peek_undo(canvas_path)
+    if entry is None:
+        print(f"No undo history available for {canvas_path.name}.")
+        sys.exit(1)
+    prev, expected_hash = entry
+    if expected_hash is None and not args.force:
+        print(
+            f"ERROR: Undo entry for {canvas_path.name} is a legacy snapshot without a head hash. "
+            "Refusing to undo without --force to avoid clobbering newer edits.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if expected_hash is not None and not args.force:
+        if not canvas_path.exists():
+            print(
+                f"ERROR: {canvas_path.name} no longer exists on disk. Re-run with --force to restore.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        current = load_canvas(canvas_path)
+        if canvas_hash(current) != expected_hash:
+            print(
+                f"ERROR: {canvas_path.name} has external changes since the last CLI mutation. "
+                "Refusing to undo to avoid clobbering newer edits (use --force to override).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    save_canvas(canvas_path, prev, record_undo=False, update_snapshot=True, expected_rev=base_rev)
+    pop_undo(canvas_path)
+    print(f"UNDONE last change to {canvas_path.name}.")
+    print(format_spatial_index(prev))
+
+
+# ============================================================================
+# CLI ARGUMENT PARSER
+# ============================================================================
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="karta-cli",
+        allow_abbrev=False,
+        description="Token-efficient CLI for collaborative Obsidian JSON Canvas (.canvas) files (also invoked via `karta <verb>`).",
+    )
+    parser.add_argument(
+        "--skill",
+        action="store_true",
+        help="Print self-contained agent SKILL.md to stdout and exit 0 (offline, no I/O)",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # 1. read
+    p_read = sub.add_parser("read", help="Read canvas (full on first run, diff + spatial index on next runs)")
+    p_read.add_argument("canvas", help="Path to .canvas file")
+    p_read.add_argument("--full", action="store_true", help="Force full canvas dump instead of diff")
+    p_read.add_argument("--peek", action="store_true", help="Do not update the saved snapshot state")
+    p_read.add_argument("--reset", action="store_true", help="Start a new full baseline unless peeking")
+    p_read.add_argument("--json", action="store_true", help="Output full canvas or structured changes as JSON")
+    p_read.add_argument("--diff-only", action="store_true", help="Skip the spatial index (first read still gives a baseline)")
+    p_read.set_defaults(func=cmd_read)
+
+    # 2. get
+    p_get = sub.add_parser("get", help="Inspect full content and edges of specific card(s) or group(s) by ID")
+    p_get.add_argument("canvas", help="Path to .canvas file")
+    p_get.add_argument("ids", nargs="+", help="One or more node/group IDs (or unique prefixes)")
+    p_get.add_argument("--json", action="store_true", help="Output selected nodes, group members and incident edges as JSON")
+    p_get.set_defaults(func=cmd_get)
+
+    # 3. add
+    p_add = sub.add_parser("add", help="Add a card (text, file, or link) with automatic layout and optional link")
+    p_add.add_argument("canvas", help="Path to .canvas file")
+    p_add.add_argument("-t", "--text", help="Markdown text content for a text card")
+    p_add.add_argument("--stdin", action="store_true", help="Read markdown text content from stdin")
+    p_add.add_argument("--raw", action="store_true", help="Do not unescape literal \\n in --text")
+    p_add.add_argument("--file", help="Vault file path for a file card")
+    p_add.add_argument("--subpath", help="Optional heading/block subpath for file card (e.g. #Heading)")
+    p_add.add_argument("--url", help="External URL for a link card")
+    p_add.add_argument("--near", help="Target node ID (or prefix) to place relative to")
+    p_add.add_argument(
+        "-d",
+        "--dir",
+        default="below",
+        choices=["right", "below", "left", "above", "down", "up", "r", "b", "l", "a", "u"],
+        help="Direction relative to --near (default: below)",
+    )
+    p_add.add_argument("--inside", help="Group ID (or prefix) to place card inside")
+    p_add.add_argument("--outside-group", action="store_true", help="Do not auto-inherit group from --near target")
+    p_add.add_argument(
+        "--gap",
+        type=int,
+        default=None,
+        help=(
+            f"Pixel gap from target node (default: {DEFAULT_CARD_GAP} inside groups, "
+            f"{DEFAULT_TOP_CARD_GAP} standalone, {DEFAULT_GROUP_GAP} for groups)"
+        ),
+    )
+    p_add.add_argument("-c", "--color", help="Card color: 1..6, red/orange/yellow/green/cyan/purple, or #RRGGBB")
+    p_add.add_argument("-l", "--link", action="store_true", help="Create edge from --near target to this new card")
+    p_add.add_argument("--link-from", help="Create edge from specified node ID to this new card")
+    p_add.add_argument("--link-to", help="Create edge from this new card to specified node ID")
+    p_add.add_argument("--label", help="Label for the created edge")
+    p_add.add_argument("--edge-color", help="Color for the created edge")
+    p_add.add_argument("--x", type=int, help="Explicit X coordinate override")
+    p_add.add_argument("--y", type=int, help="Explicit Y coordinate override")
+    p_add.add_argument("--width", type=int, help="Explicit width override")
+    p_add.add_argument("--height", type=int, help="Explicit height override")
+    p_add.add_argument("--no-avoid", action="store_true", help="Disable automatic collision avoidance")
+    p_add.add_argument("--json", action="store_true", help="Output created node as JSON (with stable 'id')")
+    p_add.set_defaults(func=cmd_add)
+
+    # 4. update
+    p_upd = sub.add_parser("update", help="Update an existing card or group (text, checkboxes, color, size)")
+    p_upd.add_argument("canvas", help="Path to .canvas file")
+    p_upd.add_argument("id", help="Node ID (or unique prefix)")
+    replacement = p_upd.add_mutually_exclusive_group()
+    replacement.add_argument("-t", "--text", help="Replace markdown text content")
+    replacement.add_argument("--stdin", action="store_true", help="Read replacement text content from stdin")
+    p_upd.add_argument("--append", help="Append line/text to existing card content")
+    p_upd.add_argument("--prepend", help="Prepend line/text to existing card content")
+    p_upd.add_argument("--raw", action="store_true", help="Do not unescape literal \\n")
+    p_upd.add_argument("--check", help="Check (- [x]) a markdown task matching text or 1-based index")
+    p_upd.add_argument("--uncheck", help="Uncheck (- [ ]) a markdown task matching text or 1-based index")
+    p_upd.add_argument("-c", "--color", help="Set color (1..6, name, #RRGGBB, or 'none' to clear)")
+    p_upd.add_argument("--label", help="Update group label")
+    p_upd.add_argument("--file", help="Update file path")
+    p_upd.add_argument("--subpath", help="Update file subpath")
+    p_upd.add_argument("--url", help="Update link URL")
+    p_upd.add_argument("--x", type=int, help="Set X coordinate")
+    p_upd.add_argument("--y", type=int, help="Set Y coordinate")
+    p_upd.add_argument("--width", type=int, help="Set width")
+    p_upd.add_argument("--height", type=int, help="Set height")
+    p_upd.add_argument("--no-resize", action="store_true", help="Do not auto-adjust height when text changes")
+    p_upd.set_defaults(func=cmd_update)
+
+    # 5. link
+    p_link = sub.add_parser("link", help="Connect two cards with an edge (auto-computes best anchor sides)")
+    p_link.add_argument("canvas", help="Path to .canvas file")
+    p_link.add_argument("--from", dest="from_node", required=True, help="Source node ID (or prefix)")
+    p_link.add_argument("--to", dest="to_node", required=True, help="Target node ID (or prefix)")
+    p_link.add_argument("--label", help="Edge label")
+    p_link.add_argument("-c", "--color", help="Edge color")
+    p_link.add_argument("--from-side", choices=["top", "right", "bottom", "left"], help="Override source side")
+    p_link.add_argument("--to-side", choices=["top", "right", "bottom", "left"], help="Override target side")
+    p_link.add_argument("--bidirectional", action="store_true", help="Put arrows on both ends")
+    p_link.set_defaults(func=cmd_link)
+
+    # 6. unlink
+    p_unlink = sub.add_parser("unlink", help="Remove an edge by ID or between two node IDs")
+    p_unlink.add_argument("canvas", help="Path to .canvas file")
+    p_unlink.add_argument("--id", help="Edge ID (or prefix)")
+    p_unlink.add_argument("--from", dest="from_node", help="Source node ID (or prefix)")
+    p_unlink.add_argument("--to", dest="to_node", help="Target node ID (or prefix)")
+    p_unlink.add_argument("--bidirectional", action="store_true", help="Remove edge in either direction")
+    p_unlink.set_defaults(func=cmd_unlink)
+
+    # 7. remove
+    p_rem = sub.add_parser("remove", help="Remove node(s)/group(s) and automatically clean up connected edges")
+    p_rem.add_argument("canvas", help="Path to .canvas file")
+    p_rem.add_argument("ids", nargs="+", help="One or more node/group IDs (or prefixes) to delete")
+    p_rem.add_argument(
+        "--with-contents", action="store_true", help="When removing a group, also delete all cards inside it"
+    )
+    p_rem.set_defaults(func=cmd_remove)
+
+    # 8. group
+    p_grp = sub.add_parser("group", help="Create a group frame, wrap existing cards, or pull cards into a group")
+    p_grp.add_argument("canvas", help="Path to .canvas file")
+    p_grp.add_argument("--label", help="Group label")
+    p_grp.add_argument("-c", "--color", help="Group color")
+    p_grp.add_argument("--wrap", help="Comma-separated node IDs to wrap in a new group frame")
+    p_grp.add_argument("--into", help="Existing group ID to move cards into")
+    p_grp.add_argument("--ids", help="Comma-separated node IDs to move into --into group")
+    p_grp.add_argument("--tidy", action="store_true", help="Auto-pack wrapped cards neatly inside the new group")
+    p_grp.add_argument("--mode", default="stack", choices=["stack", "grid", "row"], help="Packing layout mode")
+    p_grp.add_argument("--cols", type=int, default=2, help="Columns when --mode=grid (default: 2)")
+    p_grp.add_argument("--near", help="Target node/group ID to place new empty group near")
+    p_grp.add_argument("-d", "--dir", default="right", help="Direction relative to --near (default: right)")
+    p_grp.add_argument("--x", type=int, help="Explicit X coordinate")
+    p_grp.add_argument("--y", type=int, help="Explicit Y coordinate")
+    p_grp.add_argument("--width", type=int, help="Explicit width (default: 450)")
+    p_grp.add_argument("--height", type=int, help="Explicit height (default: 400)")
+    p_grp.add_argument(
+        "--group-gap",
+        type=int,
+        default=DEFAULT_GROUP_GAP,
+        help=f"Minimum outer pixel clearance around groups (default: {DEFAULT_GROUP_GAP}; internal card spacing is 20px)",
+    )
+    p_grp.add_argument(
+        "--gap",
+        type=int,
+        default=None,
+        help="Alias for --group-gap (outer clearance around groups; internal card spacing is 20px)",
+    )
+    p_grp.add_argument(
+        "--json",
+        action="store_true",
+        help="Output JSON with stable group 'id' (destination group ID for --into)",
+    )
+    p_grp.set_defaults(func=cmd_group)
+
+    # 9. tidy
+    p_tidy = sub.add_parser("tidy", help="Auto-organize cards in a group, lay out a tree, fix overlaps & edge sides")
+    p_tidy.add_argument("canvas", help="Path to .canvas file")
+    p_tidy.add_argument("--group", help="Group ID (or prefix) to neatly pack cards inside")
+    p_tidy.add_argument("--root", help="Root node ID (or prefix) to arrange connected tree from")
+    p_tidy.add_argument("--mode", default="stack", choices=["stack", "grid", "row"], help="Group packing mode")
+    p_tidy.add_argument("--cols", type=int, default=2, help="Number of columns for grid mode (default: 2)")
+    p_tidy.add_argument("-d", "--dir", default="right", help="Tree layout direction (right, below, left, above)")
+    p_tidy.add_argument("--gap", type=int, default=24, help="Pixel gap between cards inside groups (default: 24)")
+    p_tidy.add_argument(
+        "--top-card-gap",
+        type=int,
+        default=DEFAULT_TOP_CARD_GAP,
+        help=f"Minimum pixel gap between standalone top-level cards (default: {DEFAULT_TOP_CARD_GAP})",
+    )
+    p_tidy.add_argument(
+        "--group-gap",
+        type=int,
+        default=DEFAULT_GROUP_GAP,
+        help=f"Minimum pixel gap around top-level groups (default: {DEFAULT_GROUP_GAP})",
+    )
+    p_tidy.add_argument("--pack-groups", action="store_true", help="Also re-pack cards inside all groups")
+    p_tidy.set_defaults(func=cmd_tidy)
+
+    # 10. move
+    p_move = sub.add_parser("move", help="Move a card or an entire group (including its member cards)")
+    p_move.add_argument("canvas", help="Path to .canvas file")
+    p_move.add_argument("id", help="Node or group ID (or prefix) to move")
+    p_move.add_argument("--near", help="Move relative to this target node/group ID")
+    p_move.add_argument("-d", "--dir", default="right", help="Direction relative to --near (default: right)")
+    p_move.add_argument("--gap", type=int, default=60, help="Gap when moving --near (default: 60)")
+    p_move.add_argument("--dx", type=int, help="Relative X delta in pixels")
+    p_move.add_argument("--dy", type=int, help="Relative Y delta in pixels")
+    p_move.add_argument("--x", type=int, help="Absolute X position")
+    p_move.add_argument("--y", type=int, help="Absolute Y position")
+    p_move.set_defaults(func=cmd_move)
+
+    # 11. undo
+    p_undo = sub.add_parser("undo", help="Revert the last CLI mutation on the canvas")
+    p_undo.add_argument("canvas", help="Path to .canvas file")
+    p_undo.add_argument(
+        "--force",
+        action="store_true",
+        help="Undo even if the file was modified externally since the last CLI mutation",
+    )
+    p_undo.set_defaults(func=cmd_undo)
+
+    return parser
+
+
+def main() -> None:
+    # Short-circuit --skill before argparse or any filesystem/network I/O.
+    if sys.argv[1:] == ["--skill"]:
+        sys.stdout.write(SKILL_MD)
+        return
+
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.skill:
+        parser.error("--skill must be used alone")
+    try:
+        canvas_arg = getattr(args, "canvas", None)
+        if canvas_arg:
+            resolved = resolve_canvas_path(Path(canvas_arg))
+            args.canvas = str(resolved)
+            with canvas_lock(resolved):
+                args.func(args)
+        else:
+            args.func(args)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

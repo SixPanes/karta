@@ -1,0 +1,115 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage: ./bin/install [options] [makepkg options...]
+
+Options:
+  -u, --uninstall   Remove installed karta and karta-cli packages via pacman -Rns
+  -h, --help        Show this help message
+EOF
+}
+
+UNINSTALL=0
+NOCONFIRM=0
+PASS_ARGS=""
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -u|--uninstall)
+      UNINSTALL=1
+      ;;
+    --noconfirm)
+      NOCONFIRM=1
+      ;;
+    *)
+      PASS_ARGS="$PASS_ARGS $arg"
+      ;;
+  esac
+done
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  INSTALLED=""
+  for pkg in karta karta-cli; do
+    if pacman -Qq "$pkg" >/dev/null 2>&1; then
+      INSTALLED="$INSTALLED $pkg"
+    fi
+  done
+  if [ -z "$INSTALLED" ]; then
+    echo "Neither karta nor karta-cli is installed."
+    exit 0
+  fi
+  if [ "$NOCONFIRM" -eq 1 ]; then
+    # shellcheck disable=SC2086
+    exec sudo pacman -Rns --noconfirm $INSTALLED
+  else
+    # shellcheck disable=SC2086
+    exec sudo pacman -Rns $INSTALLED
+  fi
+fi
+
+"$ROOT/bin/build"
+
+# Build from a temporary local PKGBUILD so pkgbuild/PKGBUILD stays 100% standalone for AUR/release.
+TMPPKG="$(mktemp -d)"
+trap 'rm -rf "$TMPPKG"' EXIT
+
+cp "$ROOT/pkgbuild/karta.png" "$ROOT/pkgbuild/karta.desktop" "$ROOT/pkgbuild/karta.xml" "$TMPPKG/"
+cat >"$TMPPKG/PKGBUILD" <<EOF
+pkgbase=karta
+pkgname=('karta' 'karta-cli')
+pkgver=0.1.0
+pkgrel=1
+arch=('x86_64' 'aarch64')
+url='https://github.com/SixPanes/karta'
+license=('MIT')
+makedepends=('gcc' 'make' 'qt6-base' 'qt6-declarative' 'qt6-webengine' 'md4c')
+source=()
+sha256sums=()
+
+package_karta-cli() {
+  pkgdesc='Token-efficient CLI for Obsidian JSON Canvas (.canvas) files'
+  arch=('any')
+  depends=('python')
+
+  install -Dm755 "$ROOT/cli/karta-cli" "\$pkgdir/usr/bin/karta-cli"
+  install -Dm644 "$ROOT/LICENSE" "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE"
+}
+
+package_karta() {
+  pkgdesc='Lightweight native Obsidian JSON Canvas (.canvas) editor'
+  depends=(
+    'karta-cli'
+    'qt6-base'
+    'qt6-declarative'
+    'qt6-wayland'
+    'qt6-webengine'
+    'qt6-multimedia'
+    'qt6-svg'
+    'md4c'
+    'xdg-desktop-portal'
+  )
+
+  install -Dm755 "$ROOT/build/karta" "\$pkgdir/usr/bin/karta"
+  install -Dm644 "$ROOT/LICENSE" "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE"
+  install -Dm644 "\$startdir/karta.png" "\$pkgdir/usr/share/icons/hicolor/512x512/apps/karta.png"
+  install -Dm644 "\$startdir/karta.desktop" "\$pkgdir/usr/share/applications/karta.desktop"
+  install -Dm644 "\$startdir/karta.xml" "\$pkgdir/usr/share/mime/packages/karta.xml"
+}
+EOF
+
+cd "$TMPPKG"
+if [ "$NOCONFIRM" -eq 1 ]; then
+  # shellcheck disable=SC2086
+  makepkg -fsi --noconfirm $PASS_ARGS
+else
+  # shellcheck disable=SC2086
+  makepkg -fsi $PASS_ARGS
+fi

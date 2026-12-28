@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+TEST_HOME="$(mktemp -d)"
+trap 'rm -rf "$TEST_HOME"' EXIT
+unset KARTA_STATE_DIR KARTA_CONFIG_DIR
+export XDG_STATE_HOME="$TEST_HOME/state" XDG_CONFIG_HOME="$TEST_HOME/config"
+export PATH="$ROOT/cli:$PATH"
+mkdir -p "$ROOT/build/tests"
+cd "$ROOT/build/tests"
+
+qmake6 "$ROOT/tests/canvas_tests.pro"
+make -j"$(nproc)"
+QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME="" ./karta_tests "$@"

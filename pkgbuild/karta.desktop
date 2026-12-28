@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Karta
+Comment=Lightweight Obsidian JSON Canvas (.canvas) editor
+Comment[da]=Letvægts Obsidian JSON Canvas-editor
+Exec=karta %f
+Icon=karta
+Terminal=false
+Categories=Utility;Office;
+MimeType=application/x-jsoncanvas;application/x-obsidian-canvas;
+StartupWMClass=karta
